@@ -60,5 +60,6 @@ const publicLimiter = rateLimit({
 });
 
 // Mount Public Routes with the Limiter
-app.use('/api/public', publicLimiter, publicRoutes);
+const publicRateLimitEnabled = (process.env.PUBLIC_RATE_LIMIT_ENABLED || 'on').toLowerCase() !== 'off';
+app.use('/api/public', ...(publicRateLimitEnabled ? [publicLimiter, publicRoutes] : [publicRoutes]));
 module.exports = app;
