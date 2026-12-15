@@ -1,0 +1,659 @@
+PARDARSHI SERVER BLUEPRINT
+==========================
+
+Purpose
+-------
+This document describes the server as implemented in the source files inspected
+for this repository. It covers startup, request flow, route-to-function mapping,
+background work, external services, configuration, and important implementation
+notes. It is an operational/code map, not a database schema or deployment guide.
+
+Security note: src/config/firebase-service-account.json contains service-account
+credentials. Never copy its contents into documentation, logs, source control, or
+support messages. Keep production credentials in a protected secret store.
+
+1. SYSTEM OVERVIEW
+------------------
+The server is a Node.js CommonJS application using Express 5 and MySQL. It
+provides:
+
+- REST API under /api for authentication, organizations, members, projects,
+  forms, payments, transactions, public pages, reports, and push subscriptions.
+- Socket.IO for live report-chat events. The current Socket.IO room operation is
+  join_report; new_message events are emitted after report messages are saved.
+- A separate raw WebSocket endpoint at /ai-stream that relays microphone/text
+  interaction to the Google Gemini Live API and loads organization data from MySQL.
+- Background invoice/receipt and delivery-photo verification, proof-category
+  anomaly alert scheduling, and a Firebase Cloud Messaging (FCM) notification
+  queue worker.
+- AWS S3 file storage for uploaded profile pictures, project pictures, form
+  pictures, report attachments, and transaction proof documents.
+- Cashfree payment integration for incoming contributions and outgoing project
+  expense payments.
+
+Main request lifecycles
+-----------------------
+HTTP request:
+  client -> src/server.js HTTP server -> src/app.js middleware and route mount
+  -> route middleware -> controller -> MySQL / external service -> JSON response
+
+Live report chat:
+  report HTTP message -> DB transaction -> notification_queue insert ->
+  Socket.IO emit to room report_<report_id>
+
+Invoice/receipt verification:
+  expense + invoice upload -> expense_documents -> receipt verifier -> S3
+  download/hash/EXIF -> Gemini OCR and OpenStreetMap vendor lookup ->
+  verified_proofs_data or expense_document anomaly records
+
+Delivery-photo verification:
+  existing expense + delivery image upload -> delivery_proofs -> delivery
+  verifier for each image -> S3 download/hash/EXIF GPS/software checks ->
+  comparison with latest attached invoice and expense details through Gemini ->
+  verified_delivery_data or delivery_proof anomaly records
+
+Push delivery:
+  feature inserts notification_queue row -> src/services/push.worker.js polls
+  -> selects FCM tokens -> Firebase Admin sends -> queue row marked processed
+
+2. STARTUP AND REQUEST PIPELINE
+-------------------------------
+package.json
+  - npm start runs: node src/server.js
+  - npm run dev runs: nodemon src/server.js
+  - npm test is only a placeholder that exits with "Error: no test specified";
+    there is no configured automated test suite.
+
+src/server.js
+  - Loads .env through dotenv before importing server dependencies.
+  - Creates the Express app's HTTP server and attaches Socket.IO.
+  - Sets app setting "io", allowing HTTP middleware/controllers to emit events.
+  - Imports push.worker and alert.cron, which start background work as module
+    side effects.
+  - Creates a noServer WebSocket server and routes only HTTP upgrades whose path
+    is /ai-stream to ai.controller.handleAiWebSocketConnection.
+  - Leaves /socket.io/ upgrades for Socket.IO.
+  - Startup check obtains/releases a MySQL connection and verifies Cashfree API
+    connectivity. The HTTP listener starts only after both checks succeed.
+  - Port is process.env.PORT or 3000.
+
+src/app.js
+  - Enables trust proxy for the first upstream proxy.
+  - Adds req.io bridge middleware before routes.
+  - Installs express.json(), express.urlencoded({ extended: true }), CORS, and
+    Morgan development logging.
+  - Mounts routes:
+       /api/push          push.routes.js
+       /api/auth          auth.routes.js
+       /api/organization  organization.routes.js
+       /api/member        member.routes.js
+       /api/project       project.routes.js
+       /api/payment       payment.routes.js
+       /api/forms         form.routes.js
+       /api/transactions  transaction.routes.js
+       /api/prototype     prototype.routes.js
+       /api/public        public.routes.js
+  - Public endpoints use express-rate-limit: maximum 60 requests per minute
+    when PUBLIC_RATE_LIMIT_ENABLED is not "off" (default is enabled).
+  - No application-wide not-found/error-handler middleware is mounted here.
+
+3. ROUTE DIRECTORY AND API MAP
+------------------------------
+Middleware notation:
+  JWT = middlewares/auth.middleware.js protect middleware.
+  Role = middlewares/role.middleware.js requireRole([...]).
+  Guest = middlewares/guest.middleware.js verifyGuestToken.
+  Upload = middlewares/upload.middleware.js, which stores files in S3.
+  "No auth middleware" below means no protect/guest middleware is attached by the
+  route definition; it does not imply the endpoint should be considered safe.
+
+src/routes/auth.routes.js -> controllers/auth.controller.js
+  POST /api/auth/login
+      loginUser; public credentials login.
+  POST /api/auth/register
+      upload.single('profilePic') -> registerMember.
+  POST /api/auth/register-org
+      upload.single('profilePic') -> registerOrg; creates user, organization,
+      and owner membership in one database transaction.
+  POST /api/auth/send-otp
+      sendOtp; sends SMS verification through otp.dev.
+  POST /api/auth/verify-otp
+      verifyOtp; asks otp.dev to validate a phone/code pair.
+  POST /api/auth/reset-password
+      resetPassword; changes a user's password using mobile and newPass.
+  All routes here have no JWT middleware.
+
+src/routes/organization.routes.js
+  GET /api/organization/:orgId/home
+      JWT -> organization.controller.getOrganizationHomeData.
+  GET /api/organization/:orgId/anomalies
+      JWT -> organization.controller.getPendingAnomalies.
+  PUT /api/organization/:orgId
+      JWT -> requireRole(['owner']) -> optional profile_pic upload ->
+      organization.controller.updateOrganization.
+  GET /api/organization/:orgId/reports
+      JWT -> requireRole(['owner','admin','member','viewer']) ->
+      set sender role to organization -> report.controller.getReportsList.
+  GET /api/organization/:orgId/reports/:report_id
+      JWT -> same four roles -> report.controller.getReportDetailsAndChat.
+  POST /api/organization/:orgId/reports/:report_id/message
+      JWT -> requireRole(['owner','admin']) -> sender role organization ->
+      up to 5 attachment files -> report.controller.sendMessage.
+  PUT /api/organization/:orgId/reports/:report_id/status
+      JWT -> requireRole(['owner','admin']) -> sender role organization ->
+      report.controller.updateReportStatus.
+  Organization home/anomaly endpoints use JWT only in the route. Report routes
+  add organization membership/role checks.
+
+src/routes/member.routes.js -> controllers/member.controller.js
+  GET /api/member/:orgId
+      JWT -> getOrganizationMembers.
+  GET /api/member/:orgId/search/:mobile
+      JWT -> searchUserByMobile.
+  POST /api/member/:orgId/add
+      JWT -> owner role -> addOrUpdateMember.
+  DELETE /api/member/:orgId/remove/:userId
+      JWT -> owner role -> removeMember.
+
+src/routes/project.routes.js -> controllers/project.controller.js
+  GET /api/project/:orgId
+      JWT -> getOrganizationProjects.
+  POST /api/project/:orgId
+      JWT -> up to 10 "pictures" files -> createProject.
+  DELETE /api/project/:orgId/:projectId
+      JWT -> deleteProject.
+  POST /api/project/:projectId/pictures
+      JWT -> up to 10 "pictures" files -> uploadProjectPictures.
+  DELETE /api/project/picture/:pictureId
+      JWT -> deleteProjectPicture.
+  These routes do not attach requireRole in the route file.
+
+src/routes/payment.routes.js -> controllers/payment.controller.js
+  POST /api/payment/initiate
+      initiateFormPayment; creates a contribution order for a form.
+  POST /api/payment/expense/initiate
+      initiateExpensePayment; creates an outgoing project expense order.
+  POST /api/payment/webhook
+      express.json() -> cashfreeWebhook; Cashfree asynchronous callback.
+  GET /api/payment/verify/:order_id
+      verifyPayment; actively checks an order with Cashfree.
+  No JWT middleware is attached to these routes.
+
+src/routes/form.routes.js -> controllers/form.controller.js
+  POST /api/forms/save
+      JWT -> optional single "picture" upload -> saveFormDraft.
+  POST /api/forms/publish
+      JWT -> publishForm; generates a public URL and S3 QR image.
+  GET /api/forms/organization/:organization_id
+      JWT -> getOrganizationForms.
+  GET /api/forms/:form_id/submissions
+      JWT -> getFormSubmissions.
+  GET /api/forms/public/:public_slug
+      No auth -> getPublicForm.
+  POST /api/forms/submit
+      No auth -> submitPublicForm; saves free/non-payment form answers.
+  GET /api/forms/:form_id
+      JWT -> getFormById.
+  DELETE /api/forms/:form_id
+      JWT -> deleteForm.
+  These authenticated form routes do not attach requireRole in the route file.
+
+src/routes/transaction.routes.js -> controllers/transaction.controller.js
+  GET /api/transactions/:organization_id
+      getTransactions.
+  POST /api/transactions/expense/offline
+      up to 5 "proofs" files -> addOfflineExpense.
+  PUT /api/transactions/expense/:expense_id
+      upload.none() -> editExpense.
+  POST /api/transactions/contribution/offline
+      up to 5 "proofs" files -> addOfflineContribution.
+  PUT /api/transactions/contribution/:contribution_id
+      up to 5 "proofs" files -> editContribution.
+  POST /api/transactions/expense/:expense_id/manage-file
+      up to 5 "documents" files -> manageExpenseFile.
+  POST /api/transactions/:organization_id/announcements
+      createAnnouncement.
+  GET /api/transactions/:organization_id/announcements
+      getAnnouncements.
+  DELETE /api/transactions/announcements/:announcement_id
+      deleteAnnouncement.
+  The routes do not attach JWT or organization-role middleware.
+
+src/routes/public.routes.js
+  GET /api/public/org/:orgSlug
+      public.controller.getPublicOrganization.
+  GET /api/public/org/:orgSlug/project/:projectSlug
+      public.controller.getPublicProjectTransactions; each expense's proofs
+      array contains invoice and delivery URLs with proof_type labels.
+  POST /api/public/report/create
+      Guest token -> report.controller.createReport.
+  GET /api/public/report/list
+      Guest token -> report.controller.getReportsList.
+  GET /api/public/report/:report_id
+      Guest token -> report.controller.getReportDetailsAndChat.
+  POST /api/public/report/:report_id/message
+      Guest token -> up to 5 attachments -> report.controller.sendMessage.
+
+src/routes/push.routes.js -> controllers/push.controller.js
+  POST /api/push/subscribe
+      subscribe; records a contributor/admin FCM subscription based on submitted
+      guest_token, org_slug, and fcm_token.
+
+src/routes/prototype.routes.js
+  POST /api/prototype/simulate-deduction
+      Inline development/prototype handler: looks up an organization and adds a
+      BROADCAST notification_queue item simulating an unrecorded deduction.
+      No auth middleware is attached.
+
+4. CONTROLLER RESPONSIBILITIES
+------------------------------
+src/controllers/auth.controller.js
+  loginUser
+    - Finds user by mobile, checks bcrypt password hash and active account state.
+    - Signs JWT and returns user data plus active organization memberships.
+  registerMember
+    - Validates basic required fields, rejects duplicate mobile/email, hashes
+      password, optionally saves profile image URL, inserts user.
+  registerOrg
+    - Starts SQL transaction; creates the user, organization slug, and active
+      owner membership; commits or rolls back.
+  sendOtp / verifyOtp
+    - Calls otp.dev REST API using OTP_API_KEY.
+  resetPassword
+    - Finds by mobile, hashes new password, and updates password_hash.
+
+src/controllers/organization.controller.js
+  getOrganizationHomeData
+    - Reads organization profile, contact, banking, and balance fields.
+  updateOrganization
+    - Updates description, WhatsApp, UPI/bank fields, and optional profile URL.
+  getPendingAnomalies
+    - Lists pending anomaly detections and associated expense title/amount.
+
+src/controllers/member.controller.js
+  getOrganizationMembers
+    - Lists active member names, mobile numbers, pictures, and roles by join date.
+  searchUserByMobile
+    - Finds a platform user and reports their membership role/status in the org.
+  addOrUpdateMember
+    - Allows owner-authorized caller to create/reactivate membership and assign
+      one of owner/admin/editor/viewer.
+  removeMember
+    - Marks a membership removed; blocks the requester from removing themselves.
+
+src/controllers/project.controller.js
+  generateSlug (local helper)
+    - Makes a URL-friendly slug from project name.
+  getOrganizationProjects
+    - Lists projects and pictures; prefers project_pictures, then project image,
+      then linked form picture. Missing project slugs are generated in response
+      and asynchronously persisted.
+  createProject
+    - Transactionally creates project and optional picture records.
+  uploadProjectPictures
+    - Appends pictures with increasing display_order.
+  deleteProjectPicture
+    - Deletes a picture row by ID.
+  deleteProject
+    - Transactionally removes project picture rows, expense documents, expenses,
+      contributions, linked form, then rebalances organization totals. Positive
+      residual project balance is moved to general contributions; a deficit
+      becomes a general project-deficit expense. Then deletes the project.
+
+src/controllers/form.controller.js
+  saveFormDraft
+    - Creates/updates form and replaces its field definitions in a transaction.
+      Fields/options are JSON-encoded; optional picture is stored in S3.
+  publishForm
+    - Creates public slug/URL, generates a PNG QR code, uploads it to S3, stores
+      publication metadata.
+  getPublicForm
+    - Returns published, active form and ordered field definitions.
+  getFormSubmissions
+    - Returns submission answers/contact data (no payment data in this query).
+  getOrganizationForms
+    - Lists management and publication metadata for an organization.
+  submitPublicForm
+    - Stores contributor details, answers JSON, and request IP.
+  getFormById
+    - Returns form basics and ordered fields for editing.
+  deleteForm
+    - Attempts to remove form picture/QR objects from S3, then deletes form row;
+      comments expect foreign-key cascade for fields/submissions.
+
+src/controllers/payment.controller.js
+  convertToEnglishDigits (helper)
+    - Converts Devanagari digits in phone numbers, strips non-digits.
+  sendWhatsAppNotification (helper)
+    - Looks up organization/project display names and calls the configured
+      WhatsApp service; failure is logged and does not fail payment response.
+  initiateFormPayment
+    - Extracts contributor details (including from form answer labels where
+      recognized), confirms form and organization receiving details, creates
+      Cashfree vendor if needed, stores form submission, creates Cashfree order.
+  initiateExpensePayment
+    - Requires a valid positive amount and project with sufficient balance,
+      creates a vendor and pending online expense, creates Cashfree order.
+  cashfreeWebhook
+    - On PAYMENT_SUCCESS_WEBHOOK, idempotency-checks contribution/expense,
+      stores successful payment details, updates org/project totals, assigns
+      contributor access token, and queues broadcast notifications as applicable.
+  verifyPayment
+    - Fetches order status from Cashfree. When paid, transactionally records the
+      matching contribution or expense if not already recorded, updates totals,
+      and returns status/amount/order type.
+
+src/controllers/transaction.controller.js
+  getDateFilterSQL (helper)
+    - Builds date SQL for today, 7 days, 1 month, 6 months, 1 year, or all.
+  getTransactions
+    - Reads organization/project totals, contributions, expenses, creators, and
+      combined invoice/delivery proof metadata; optional project/date filters.
+  addOfflineExpense
+    - Checks available project balance, inserts expense and S3 document rows,
+      updates organization/project totals in a transaction, then schedules proof
+      verification if a file was attached.
+  editExpense
+    - Edits expense text/project/amount and reverses/reapplies totals for paid
+      expenses; blocks amount change for online payment records.
+  addOfflineContribution
+    - Inserts successful offline contribution and increases org/project totals.
+  editContribution
+    - Changes contributor/project/amount, blocks amount changes for non-offline
+      gateway records, adjusts totals when relevant.
+  manageExpenseFile
+    - Deletes delivery proof or receipt-document row, or uploads files as
+      delivery proofs/expense documents. It accepts only invoice/delivery proof
+      types; invoice uploads schedule verification for the first file, while
+      every accepted delivery image schedules the separate delivery verifier.
+      Removal is scoped to the matching proof category and expense.
+  createAnnouncement
+    - Stores show/hide announcement and queues a broadcast notification if shown.
+  getAnnouncements / deleteAnnouncement
+    - Lists announcements with linked project/expense/creator or deletes by ID.
+
+src/controllers/public.controller.js
+  getPublicOrganization
+    - Returns active organization public profile and totals, active members,
+      projects, and shown announcements.
+  getPublicProjectTransactions
+    - Resolves active org/project slugs and returns project totals, successful
+      contributions, and non-rejected expenses with invoice and delivery proof
+      metadata. Each proof object contains id, url, name, and proof_type
+      ('invoice' or 'delivery') so the frontend can distinguish them.
+
+src/controllers/report.controller.js
+  createReport
+    - Requires sender role contributor; duplicate-checks transaction-linked
+      reports; creates report and initial message in a DB transaction.
+  sendMessage
+    - Stores report message and optional S3 attachments, updates report status,
+      queues push notification, emits Socket.IO new_message after commit.
+  getReportDetailsAndChat
+    - Reads report/transaction metadata and chronological chat with attachment
+      details and organization member display information.
+  getReportsList
+    - Lists reports for the verified guest token or selected organization ID.
+  updateReportStatus
+    - Organization-only handler; accepts open/in_progress/resolved/closed and
+      sets/clears resolved_at accordingly.
+
+src/controllers/push.controller.js
+  subscribe
+    - Resolves org slug, upserts FCM token for submitted guest token/org pair.
+
+5. MIDDLEWARE, SERVICES, AND UTILITIES
+--------------------------------------
+src/middlewares/auth.middleware.js
+  protect
+    - Reads Bearer JWT from Authorization header, verifies with JWT_SECRET,
+      attaches decoded payload as req.user; sends 401 for missing/invalid token.
+
+src/middlewares/guest.middleware.js
+  verifyGuestToken
+    - Reads x-guest-token, body.guest_token, or query token; finds a successful
+      contribution by access_token; attaches contribution to req.guest and locks
+      req.sender_role to contributor.
+
+src/middlewares/role.middleware.js
+  requireRole(allowedRoles)
+    - Resolves org ID from params/body; finds active organization membership for
+      JWT user; rejects missing membership or role; attaches req.userOrgRole.
+
+src/middlewares/upload.middleware.js
+  - Configures Multer + multer-s3. Uses AWS region/access keys/bucket from env.
+  - Creates object key from field name, timestamp/random suffix, and extension.
+  - Route-level file field/count limits are specified in route files. This
+    middleware itself does not declare MIME/size validation limits.
+
+src/services/cashfree.service.js
+  createVendor(vendorData)
+    - Builds Easy Split vendor request, optional bank/UPI objects, sends to API.
+  createOrder(orderData)
+    - Creates INR order with customer, tags, return URL, and 100% vendor split.
+  verifyConnection()
+    - Probes a deliberately fake order; treats 404 as authenticated connectivity,
+      rejects 401 as invalid/missing credentials.
+  cashfreeApi
+    - Configured Axios instance exported for order verification.
+
+src/services/verification.service.js
+  runDocumentVerification(...)
+    - Downloads/processes a proof, checks duplicate SHA-256, records EXIF/hash,
+      flags image-software indicators, calls analyzeReceipt, compares claimed and
+      extracted amount/context/vendor/address, stores anomaly detections, and
+      approves expense/stores verified proof only when no anomaly/forgery flags.
+
+src/services/delivery-verification.service.js
+  runDeliveryVerification(...)
+    - Processes each delivery image's SHA-256, EXIF GPS and Software tag;
+      stores valid coordinates; compares the photo with the latest invoice
+      image/PDF and stored OCR line items when available; writes delivery
+      anomalies after successful Gemini analysis or a clean verified result.
+      It does not approve or change the expense payment/status.
+
+src/services/ai.service.js
+  safeJsonParse(data)
+    - Accepts MySQL JSON values as object or string; returns empty object on
+      absent/invalid JSON.
+  analyzeReceipt(imageBuffer, mimeType, expectedTitle, expectedDescription)
+    - Sends receipt image/PDF to Gemini with a structured OCR/audit schema,
+      then searches OpenStreetMap Nominatim for vendor/address consistency.
+    - Returns OCR details and map match booleans.
+  analyzeDeliveryPhoto(...)
+    - Sends the delivery image and, when available, the latest invoice image/PDF
+      plus stored invoice line items to Gemini for visual item comparison.
+  generateAiContextPayload(organization_id, project_id)
+    - Reads org/project totals, projects, contributions, expenses, proofs,
+      delivery proof URLs/metadata, verified delivery analysis, anomalies,
+      announcements, and reports. Returns the linked transaction/audit context
+      to the live AI assistant. Proof URLs are included as JSON text; the live
+      voice flow does not send delivery photo binary data or a picture-display
+      event.
+
+src/services/alert.cron.js
+  - Schedules every five seconds.
+  - Groups pending anomaly detections at least 15 seconds old by expense and
+    proof_type, creates a Marathi alert with project/expense details, inserts a
+    BROADCAST notification_queue row, and marks detections sent.
+  - It groups delivery anomalies by expense/proof_type, not delivery_id; one
+    alert may cover multiple anomalous photos, with MAX(proof_details) selecting
+    one detailed AI result.
+
+src/services/push.worker.js
+  - Initializes Firebase Admin once. On hosted Render path it attempts
+    /etc/secrets/firebase-service-account.json; otherwise loads the local
+    src/config/firebase-service-account.json file.
+  - Polls notification_queue every 10 seconds, selecting up to 50 pending tasks.
+  - BROADCAST targets contributor subscriptions; a specific guest_token targets
+    that contributor; null guest token targets organization/admin subscriptions.
+  - Sends FCM messages in batches of up to 500 tokens; marks each task processed.
+
+src/utils/documentProcessor.js
+  processDocument(fileKey)
+    - Downloads S3 object, computes SHA-256, reads EXIF GPS/software metadata,
+      and returns buffer/hash/forgery-indicator/coordinates/software tag.
+
+src/utils/generateToken.js
+  generateToken(userId, isPlatformAdmin)
+    - Signs JWT payload { id, isAdmin } using JWT_SECRET and JWT_EXPIRES_IN.
+
+6. REAL-TIME AI WEBSOCKET
+-------------------------
+src/controllers/ai.controller.js
+  handleAiWebSocketConnection(clientWs, req)
+    - Handles auth_handshake: accepts organization/project ID or resolves active
+      organization/project slugs, constructs DB context, then connects to Gemini.
+    - Sends setup including the model, spoken-audio response config, Marathi
+      system instructions/context, transcription, and activity detection. The
+      database context includes invoice and delivery proof URLs/metadata,
+      verified delivery analysis, and proof-category anomaly data.
+    - URLs reach Gemini as text inside the context JSON; the live session does
+      not fetch those URLs as images or emit a structured image-display event.
+    - Buffers up to roughly 60 audio chunks while Gemini connects, then flushes
+      buffered audio and a pending turn-end signal after setup completes.
+    - Accepts realtime_audio chunks as 16 kHz PCM base64. Sends each as both
+      realtimeInput.audio and mediaChunks to support protocol compatibility.
+    - Accepts text types client_text, text_query, user_text, and text.
+    - Accepts turn-end types audio_stream_end, finish_turn, and speech_end; sends
+      one realtimeInput.audioStreamEnd signal.
+    - Passes through realtimeInput/clientContent messages when Gemini is ready.
+    - Normalizes transcription and inline audio field naming before relaying
+      Gemini frames. Relays setup/error/disconnect status to client.
+    - Closes Gemini connection and clears buffers on client close/error.
+
+7. DATA AREAS REFERENCED IN SQL
+-------------------------------
+There is no schema/migration directory in the checked-in project file list. The
+supplied root-level "PARDARSHI DATA-BASE- structure.txt" describes an intended
+schema, but it is not an applied migration or proof that the deployed database
+matches it. The source references these table groups:
+
+- Identity and org: users, organizations, organization_members.
+- Projects and forms: organization_projects, project_pictures, forms,
+  form_fields, form_submissions.
+- Financial records: contributions, expenses, expense_documents, delivery_proofs.
+- AI audit: verified_proofs_data, verified_delivery_data, anomaly_detections.
+- Public communications: announcements, reports, report_messages,
+  report_attachments.
+- Push delivery: notification_queue, push_subscriptions.
+
+The code updates stored total_received, total_expenses, and remaining_balance
+fields when recording payments/transactions. These cached balances are used by
+public endpoints and project/payment checks.
+
+8. CONFIGURATION AND EXTERNAL DEPENDENCIES
+------------------------------------------
+Environment variables referenced by source:
+
+Database:
+  DB_HOST, DB_USER, DB_PASSWORD, DB_NAME, DB_PORT
+
+JWT and token expiry:
+  JWT_SECRET, JWT_EXPIRES_IN
+
+AWS S3:
+  AWS_REGION, AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY, AWS_S3_BUCKET
+
+Payments and frontend:
+  CASHFREE_API_URL, CASHFREE_CLIENT_ID, CASHFREE_CLIENT_SECRET,
+  CASHFREE_API_VERSION, FRONTEND_URL
+
+AI:
+  GEMINI_API_KEY, GEMINI_LIVE_MODEL (default models/gemini-3.8-live),
+  GEMINI_API_VERSION (default v1beta)
+
+Other:
+  PORT (default 3000), PUBLIC_RATE_LIMIT_ENABLED (default on),
+  OTP_API_KEY, WHATSAPP_SERVER_URL
+
+External services in use:
+  MySQL, AWS S3, Cashfree, Gemini API, OpenStreetMap Nominatim, otp.dev,
+  Firebase Cloud Messaging, and optionally a WhatsApp HTTP service.
+
+package.json also includes Helmet, whatsapp-web.js, QR libraries, Socket.IO,
+WebSocket, and other dependencies. Helmet is not mounted in src/app.js; the
+WhatsApp notification path currently calls an HTTP service URL rather than
+starting whatsapp-web.js in these source files.
+
+9. IMPORTANT IMPLEMENTATION NOTES
+---------------------------------
+These are source observations to help maintainers understand current behavior;
+they are not proposed code changes:
+
+- Several transactional endpoints are mounted without JWT/organization-role
+  middleware (notably payment, transaction, projects beyond JWT, and forms beyond
+  JWT). Check the exact route before assuming authentication or tenant scoping.
+- Some JWT-protected form/project/organization routes do not check organization
+  membership in the route definition.
+- Guest token middleware validates that a successful contribution token exists.
+  Report handlers should also ensure the requested report belongs to that
+  contribution token; inspect this boundary when changing report access logic.
+- Reset-password route is public and its handler checks mobile/new password;
+  that handler does not itself call OTP verification.
+- Cashfree webhook handler processes the JSON body; the route does not show
+  signature verification middleware. Confirm provider configuration and trust
+  boundary before relying on webhook authenticity.
+- Socket.IO CORS origin is "*"; the current report-room join handler joins the
+  requested report_<id> room without an authentication check in server.js.
+- projectController.getOrganizationProjects has a self-healing slug background
+  update after responding. It catches malformed pictures parsing with an empty
+  catch, so malformed JSON yields no parsed picture list.
+- src/controllers/transaction.controller.js calls
+  verificationService.runDocumentVerificatio (missing the final "n") in the
+  addOfflineExpense background task. The service export is
+  runDocumentVerification. As currently written, receipt verification started
+  from this specific workflow will fail at that call. The manageExpenseFile
+  upload path uses the correctly spelled function.
+- manageExpenseFile rejects unsupported proof_type/action values, sends invoice
+  files to expense_documents and delivery images to delivery_proofs, verifies
+  only the first invoice in a request, and schedules each delivery image for
+  its own verifier.
+- Delivery anomalies are written only after AI analysis succeeds. If file
+  processing or AI fails, the delivery service logs the error but has no
+  dedicated failed/retry record. Receipt duplicate and software-tag anomalies
+  can be inserted before Gemini completes.
+- The delivery verifier checks EXIF GPS presence/range and a known image-editor
+  Software-tag list; it does not perform project geofencing or duplicate-image
+  detection. Such metadata/AI checks cannot prove photo authenticity.
+- No delivery-photo-missing anomaly is generated for expenses without delivery
+  uploads. MISSING_DELIVERY_PHOTO remains a translation label only.
+- Invoice verification uses expense_documents.file_hash,
+  delivery_latitude, and delivery_longitude in SQL. Those columns are not listed
+  in the supplied expense_documents DDL; check the deployed schema.
+- The alert cron separates receipt and delivery groups by proof_type, but does
+  not group by delivery_id. Multiple anomalous photos may share an alert whose
+  MAX(proof_details) represents only one AI analysis.
+- The public project transaction endpoint now returns both invoice and delivery
+  proof URLs in an expense's proofs array, tagged with proof_type='invoice' or
+  proof_type='delivery'. The public organization endpoint does not include
+  expense proofs.
+- The live voice assistant context contains proof URLs as text and associated
+  stored analyses. It does not send image bytes or a display command to the
+  frontend; no AI-controlled picture-display action is implemented.
+- src/controllers/transaction.controller.js has multiple endpoints using the
+  body/route directly for organization/project IDs; authorization and tenant
+  checks should be evaluated before exposing them beyond trusted clients.
+- src/controllers/form.controller.js delete helper catches S3 deletion errors
+  and continues with DB deletion. It also declares the parsed S3 key inside the
+  try block and references it in the catch log; if URL parsing itself throws,
+  that log expression may itself raise a ReferenceError.
+- Start-up imports workers before the database/Cashfree readiness checks. The
+  push worker initializes Firebase credentials during import.
+- The existing imp.txt is a separate AI architecture note, not a source of
+  truth for current implementation. In particular, its claims about microphone
+  silence-tail padding and sending a second end-of-stream marker are not present
+  in the inspected ai.controller.js; current implementation sends one
+  audioStreamEnd signal and does not append silence.
+- src/config/firebase-service-account.json is a credential file and has
+  intentionally not been read or reproduced in this blueprint.
+
+10. CHANGE / TEST STATUS
+------------------------
+This blueprint update is documentation only. The documented source behavior
+includes the separate delivery verifier, proof-category anomaly/alert handling,
+live assistant delivery-proof context, and public invoice/delivery proof listing.
+The documented source code was not changed as part of this blueprint edit.
+package.json still has no configured automated test suite (npm test is a
+placeholder); targeted JavaScript syntax/editor checks and mocked delivery/
+assistant-context checks have been run for the related implementation.

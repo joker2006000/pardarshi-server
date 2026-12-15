@@ -1,5 +1,6 @@
 const db = require('../config/db');
 const verificationService = require('../services/verification.service'); // <-- ADD THIS IMPORT
+const deliveryVerificationService = require('../services/delivery-verification.service');
 
 // Helper function to generate date filter SQL
 const getDateFilterSQL = (filterType, dateColumn) => {
@@ -314,6 +315,10 @@ exports.manageExpenseFile = async (req, res) => {
 
     const connection = await db.getConnection();
     try {
+        if (!['upload', 'delete'].includes(action) || !['invoice', 'delivery'].includes(proof_type)) {
+            return res.status(400).json({ error: "Action must be upload/delete and proof_type must be invoice/delivery." });
+        }
+
         const [expenseRows] = await connection.query(
             `SELECT organization_id, project_id, amount, title, description, created_by 
              FROM expenses WHERE expense_id = ?`, 
@@ -332,14 +337,25 @@ exports.manageExpenseFile = async (req, res) => {
             if (!file_id) throw new Error("File ID is required for deletion");
 
             if (proof_type === 'delivery') {
-                await connection.query(`DELETE FROM delivery_proofs WHERE delivery_id = ?`, [file_id]);
+                await connection.query(
+                    `UPDATE anomaly_detections
+                     SET verification_status = 'verified', alert_message_status = 'sent'
+                     WHERE proof_type = 'delivery_proof' AND delivery_id = ? AND expense_id = ?`,
+                    [file_id, expense_id]
+                );
+                await connection.query(
+                    `DELETE FROM delivery_proofs WHERE delivery_id = ? AND expense_id = ?`,
+                    [file_id, expense_id]
+                );
             } else {
                 await connection.query(
                     `UPDATE anomaly_detections SET verification_status = 'verified', alert_message_status = 'sent' 
-                     WHERE proof_url = (SELECT file_url FROM expense_documents WHERE document_id = ?)`, 
-                    [file_id]
+                     WHERE proof_type = 'expense_document' AND proof_url = (
+                         SELECT file_url FROM expense_documents WHERE document_id = ? AND expense_id = ?
+                     )`,
+                    [file_id, expense_id]
                 );
-                await connection.query(`DELETE FROM expense_documents WHERE document_id = ?`, [file_id]);
+                await connection.query(`DELETE FROM expense_documents WHERE document_id = ? AND expense_id = ?`, [file_id, expense_id]);
             }
             
             await connection.commit();
@@ -351,36 +367,48 @@ exports.manageExpenseFile = async (req, res) => {
         // ---------------------------------------
         if (action === 'upload') {
             if (!req.files || req.files.length === 0) {
+                await connection.rollback();
                 return res.status(400).json({ error: "No pictures uploaded." });
             }
-            
-            const documentQueries = req.files.map(file => {
-                if (proof_type === 'delivery') {
-                    return connection.query(
-                        `INSERT INTO delivery_proofs (expense_id, file_url, file_name, file_type) VALUES (?, ?, ?, ?)`, 
+
+            if (proof_type === 'delivery' && req.files.some(file => !/^image\/(jpeg|png|webp|heic|heif)$/i.test(file.mimetype))) {
+                await connection.rollback();
+                return res.status(400).json({ error: "Delivery proofs must be image files." });
+            }
+
+            const deliveryIds = [];
+            if (proof_type === 'delivery') {
+                for (const file of req.files) {
+                    const [result] = await connection.query(
+                        `INSERT INTO delivery_proofs (expense_id, file_url, file_name, file_type) VALUES (?, ?, ?, ?)`,
                         [expense_id, file.location, file.originalname, file.mimetype]
                     );
-                } else {
-                    return connection.query(
+                    deliveryIds.push(result.insertId);
+                }
+            } else {
+                const documentQueries = req.files.map(file => connection.query(
                         `INSERT INTO expense_documents (expense_id, file_url, file_name, file_type) VALUES (?, ?, ?, ?)`, 
                         [expense_id, file.location, file.originalname, file.mimetype]
-                    );
-                }
-            });
-            
-            await Promise.all(documentQueries);
+                    ));
+                await Promise.all(documentQueries);
+            }
             await connection.commit();
             res.status(200).json({ success: true, message: `Successfully uploaded ${req.files.length} ${proof_type} picture(s).` });
 
-            const primaryFile = req.files[0];
-            
             if (proof_type === 'delivery') {
-                /*
-                setImmediate(() => {
-                    verificationService.runDeliveryVerification({ ... });
+                req.files.forEach((primaryFile, index) => {
+                    setImmediate(() => deliveryVerificationService.runDeliveryVerification({
+                        expenseId: expense_id,
+                        deliveryId: deliveryIds[index],
+                        organizationId: exp.organization_id,
+                        projectId: exp.project_id,
+                        primaryFile,
+                        title: exp.title,
+                        description: exp.description
+                    }));
                 });
-                */
             } else {
+                const primaryFile = req.files[0];
                 setImmediate(() => {
                     verificationService.runDocumentVerification({
                         expenseId: expense_id, organizationId: exp.organization_id, projectId: exp.project_id,

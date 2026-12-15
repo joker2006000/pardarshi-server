@@ -1,0 +1,510 @@
+PARDARSHI DOCUMENT VERIFICATION BLUEPRINT
+=========================================
+
+Purpose and scope
+-----------------
+This blueprint explains the current invoice/receipt and delivery-photo
+verification paths, anomaly creation, alert scheduling, public proof listing,
+and live voice-assistant context represented in the server source.
+
+IMPORTANT: The "current implementation" sections describe code that exists now.
+Known defects and unimplemented behavior are called out explicitly. This file is
+documentation; it does not itself change application code.
+
+Never put credentials, Firebase service-account content, or private access keys
+in this document. Keep uploaded documents and signed URLs private where possible.
+
+1. SHORT SUMMARY
+----------------
+There are two proof categories in the transaction workflow:
+
+1) Invoice/receipt document
+   - Intended evidence: bill/receipt for a claimed expense.
+   - Stored in: expense_documents.
+   - Active analysis: file hash + selected EXIF metadata + Gemini OCR/audit +
+     OpenStreetMap vendor/address lookup.
+   - Verification service: src/services/verification.service.js.
+   - Clean result: expense status becomes approved and a
+     verified_proofs_data row is written.
+   - Failed checks: one or more anomaly_detections rows are written; a cron job
+     later queues a Marathi push alert.
+
+2) Delivery photograph
+   - Intended evidence: photograph showing that purchased goods/services were
+     actually delivered or received.
+   - Stored in: delivery_proofs.
+   - Active analysis: separate delivery verifier checks EXIF GPS/software
+     metadata and asks Gemini to compare the photo with the latest invoice
+     attached to the expense, when available.
+   - Clean result: verified_delivery_data.
+   - Failed checks after successful AI analysis: delivery-specific rows in the
+     shared anomaly_detections table, with proof_type='delivery_proof' and the
+     delivery_id.
+
+The two categories must not be treated as interchangeable. A receipt proves
+what was billed; a delivery photo is evidence of fulfillment. Current code
+shares S3 retrieval and alert infrastructure, while keeping their analysis and
+clean-result tables separate. A missing delivery photo alone does not create an
+anomaly.
+
+2. END-TO-END CURRENT RECEIPT FLOW
+----------------------------------
+
+Flow A - proof uploaded with a new offline expense
+
+Client
+  -> POST /api/transactions/expense/offline
+     multipart form: expense fields + "proofs" (up to 5 files)
+  -> src/routes/transaction.routes.js
+  -> Multer/S3 middleware
+  -> transaction.controller.addOfflineExpense
+  -> MySQL expense + expense_documents rows and balance updates
+  -> setImmediate verification callback
+  -> verification.service.runDocumentVerificatio (current misspelled call)
+  -> documentProcessor.processDocument (S3 download/hash/EXIF)
+  -> ai.service.analyzeReceipt (Gemini OCR + OSM lookup)
+  -> verified_proofs_data OR anomaly_detections
+  -> alert.cron creates notification_queue entry for anomalies
+  -> push.worker sends FCM message
+
+Flow B - proof added to an existing expense
+
+Client
+  -> POST /api/transactions/expense/:expense_id/manage-file
+     multipart form: action=upload, proof_type=invoice, "documents" files
+  -> transaction.controller.manageExpenseFile
+  -> files saved to expense_documents
+  -> first uploaded file passed to runDocumentVerification
+  -> same receipt analysis, anomaly and approval flow as above
+
+The offline-expense path's callback currently uses the misspelled method and
+does not successfully start receipt verification. The existing-expense invoice
+path calls the correctly named method but analyzes only the first file in a
+request.
+
+Flow C - delivery photo added to an existing expense
+
+Client
+  -> POST /api/transactions/expense/:expense_id/manage-file
+     multipart form: action=upload, proof_type=delivery, "documents" images
+  -> transaction.controller.manageExpenseFile stores each delivery_proofs row
+  -> each uploaded image is scheduled for delivery-verification.service
+  -> documentProcessor downloads image, calculates SHA-256, reads EXIF GPS and
+     Software tag; valid coordinates are stored on delivery_proofs
+  -> latest expense_documents invoice (if present) and stored OCR line items
+     are associated with the delivery photo
+  -> ai.service.analyzeDeliveryPhoto compares invoice, photo, and expense text
+  -> verified_delivery_data OR delivery-specific anomaly_detections rows
+  -> alert.cron may queue a Marathi alert for the anomaly rows
+
+The verifier still runs AI when no invoice is attached. It records that bill
+comparison was unavailable and creates DELIVERY_BILL_UNAVAILABLE after AI
+analysis completes. No background check creates MISSING_DELIVERY_PHOTO for
+expenses without a delivery upload.
+
+3. CURRENT RECEIPT PROCESSING DETAILS
+-------------------------------------
+
+3.1 Upload and database registration
+
+src/middlewares/upload.middleware.js
+  - Uses Multer with multer-s3 and AWS S3.
+  - Each uploaded object receives a generated S3 key. Multer's file object
+    provides key, location, originalname, and mimetype, which later code uses.
+  - The middleware uses AWS_REGION, AWS_ACCESS_KEY_ID,
+    AWS_SECRET_ACCESS_KEY, and AWS_S3_BUCKET.
+
+src/controllers/transaction.controller.js - addOfflineExpense
+  - Reads organization/project and expense details from the request body.
+  - Checks project remaining balance when a project ID was supplied.
+  - Inserts the expense with offline payment fields and an initial status of
+    pending.
+  - Inserts every uploaded "proofs" file into expense_documents.
+  - Updates organization/project totals and commits before returning success.
+  - Selects req.files[0] as uploadedPrimaryFile for verification. Other files
+    are stored but are not individually passed to the verifier here.
+  - CURRENT DEFECT: invokes verificationService.runDocumentVerificatio(...)
+    (missing the final "n"), whereas the service exports
+    runDocumentVerification. This callback therefore attempts to call an
+    undefined function after the HTTP response. Receipt verification initiated
+    through this route does not run as written; an uncaught TypeError may also
+    disrupt the Node process depending on runtime error handling.
+
+src/controllers/transaction.controller.js - manageExpenseFile
+  - Reads action, proof_type, and optional file_id from the request body.
+  - Accepts action=upload/delete and proof_type=invoice/delivery; unsupported
+    values are rejected.
+  - Invoice uploads go to expense_documents and the first uploaded file is
+    passed to verificationService.runDocumentVerification.
+  - Delivery uploads must use supported image MIME types, are stored in
+    delivery_proofs, and every uploaded image is passed to the separate
+    delivery-verification.service.runDeliveryVerification.
+  - Delivery deletion updates only the matching delivery anomaly rows before
+    deleting that expense's delivery_proofs row. Invoice deletion is scoped to
+    the matching expense_documents row and receipt anomaly category.
+  - The endpoint expects the "documents" file field, up to 5 files.
+
+3.2 File download, hashing, and metadata inspection
+
+src/utils/documentProcessor.js - processDocument(fileKey)
+  - Downloads the S3 object using the configured bucket and file key.
+  - Builds a buffer and computes a SHA-256 hash of the exact file bytes.
+  - Attempts EXIF parsing for GPS/TIFF metadata.
+  - Sets isForged=true if EXIF Software text contains "photoshop", "canva", or
+    "snapseed". This is a simple metadata indicator, not proof of manipulation.
+  - Returns buffer, fileHash, isForged, latitude, and longitude.
+    Current code also returns the Software tag.
+  - Missing/unreadable EXIF is logged as a warning; absent EXIF does not itself
+    set isForged.
+  - Valid zero-valued GPS coordinates are accepted by the current numeric
+    coordinate check.
+
+3.3 Verification decisions and database writes
+
+src/services/verification.service.js - runDocumentVerification(...)
+  1. Calls processDocument(primaryFile.key).
+  2. Searches expense_documents for an existing matching file_hash.
+     - The lookup is not scoped to an organization or expense.
+     - If found, inserts a DUPLICATE_RECEIPT anomaly with pending verification
+       and alert status, then returns without calling Gemini.
+  3. Otherwise updates the document row matching primaryFile.location with
+     file_hash and extracted delivery_latitude/delivery_longitude fields.
+  4. If metadata indicates possible image editing, inserts a FORGERY_DETECTED
+     anomaly. The service continues into AI analysis.
+  5. Calls ai.service.analyzeReceipt with the bytes, MIME type, expense title,
+     and description.
+  6. Compares claimed amount with AI-extracted total_amount. Absolute difference
+     greater than 1.0 creates PRICE_MISMATCH.
+  7. context_match === false creates CONTEXT_MISMATCH.
+  8. maps_vendor_found === false creates FAKE_VENDOR_DETECTED.
+  9. maps_address_match === false creates VENDOR_ADDRESS_MISMATCH.
+ 10. Serializes the full AI result into proof_details for the applicable
+     amount/context/vendor/address anomaly rows.
+ 11. Only when none of those checks detected an anomaly and isForged is false:
+       - sets expenses.status='approved'
+       - creates verified_proofs_data with the full AI JSON in information and
+         the associated expense_documents.document_id.
+
+Important interpretation:
+  - Payment status and audit status are separate fields. An offline expense is
+    inserted as payment_status='success', status='pending'. Successful receipt
+    audit changes status to approved; the verifier does not update payment
+    totals because those were updated by addOfflineExpense already.
+  - Anomaly rows do not explicitly change the expense status in this service;
+    the expense can remain pending.
+  - A duplicate anomaly returns before the current file row is updated with its
+    hash. A forged document continues to AI analysis but cannot be approved.
+  - The AI schema contains anomaly_flags and anomaly_reason. Current verification
+    decision code explicitly checks total_amount, context_match, and the two
+    OSM booleans; it does not loop through anomaly_flags.
+  - CALCULATION_ERROR exists in alert translations, but no active receipt
+    verification insertion for CALCULATION_ERROR was found.
+  - Duplicate/forgery-only anomaly inserts do not include proof_details, so the
+    alert may have no detailed AI Marathi analysis for those flags.
+  - Receipt anomaly inserts do not set proof_type or document_id explicitly;
+    they rely on the database default proof_type='expense_document'.
+  - The supplied database structure's expense_documents DDL does not list the
+    file_hash, delivery_latitude, or delivery_longitude columns used by this
+    verifier. If the deployed schema matches that DDL exactly, the relevant
+    receipt SQL statements will fail unless those columns exist separately.
+
+3.4 Gemini OCR and vendor lookup
+
+src/services/ai.service.js - analyzeReceipt(...)
+  - Uses the Google GenAI SDK with model gemini-3.5-flash-lite.
+  - Treats application/pdf as a document input; other MIME types as images.
+  - Requests structured JSON: vendor/address components, date, total/tax,
+    line items, context_match, anomaly descriptions/flags, and Marathi analysis.
+  - Sends extracted vendor name, city, and postcode to OpenStreetMap Nominatim.
+  - maps_vendor_found becomes true when a candidate is returned.
+  - maps_address_match becomes true when returned postcode matches OR returned
+    city contains the expected city.
+  - OSM errors are logged and leave both booleans false. The receipt verifier
+    then treats false booleans as anomalies. This means an external lookup
+    outage can look like a vendor/address failure in the current logic.
+  - Gemini failures are logged and rethrown; the verification service catches
+    and logs the error but does not insert a dedicated processing-failed status.
+
+3.5 Delivery photo metadata and comparison
+
+src/services/delivery-verification.service.js - runDeliveryVerification(...)
+  1. Downloads each delivery image through documentProcessor and calculates a
+     SHA-256 hash.
+  2. Checks EXIF latitude/longitude for numeric values in valid geographic
+     ranges. The extracted coordinates are written to delivery_proofs; missing
+     or invalid coordinates later create DELIVERY_LOCATION_MISSING.
+  3. Checks the Software tag against Photoshop, Canva, Snapseed, Lightroom,
+     PicsArt, GIMP, Facetune, Pixlr, and Photopea. A matching tag later creates
+     DELIVERY_EDITING_SOFTWARE. It is an indicator, not proof of editing.
+  4. Selects the latest invoice file attached to the same expense. If found,
+     downloads it and passes it, any stored OCR line_items, the delivery photo,
+     and expense title/description to ai.service.analyzeDeliveryPhoto.
+  5. If no invoice is attached, still runs AI against the delivery image and
+     expense details; adds DELIVERY_BILL_UNAVAILABLE after AI succeeds.
+  6. Maps the AI output to DELIVERY_PHOTO_MISMATCH when items_match='no' or
+     assessment='mismatch'; to DELIVERY_AI_REVIEW_REQUIRED for an unclear or
+     non-consistent result; and to DELIVERY_AI_EDITING_SUSPECTED when
+     visible_tampering=true.
+  7. Writes each applicable reason to anomaly_detections with
+     proof_type='delivery_proof', delivery_id, proof_url, and the full structured
+     AI result in proof_details. If there are no reasons, stores the result in
+     verified_delivery_data.ai_analysis.
+  8. Does not approve the expense or change its amount or payment status.
+
+Failure and interpretation notes:
+  - Delivery anomalies are written only after AI analysis succeeds. If S3,
+    document processing, or AI analysis fails, the service logs an error and
+    does not create an anomaly or a dedicated failed/retry record. GPS metadata
+    may already have been written before a later AI failure.
+  - A missing delivery photo is not scanned for and does not create an anomaly.
+  - There is no delivery-image duplicate-hash check or geofence comparison.
+  - AI can compare visible items and flag visible concerns, but cannot prove
+    that a photo is genuine or prove where it was captured.
+
+4. ANOMALY ALERT AND PUSH DELIVERY FLOW
+--------------------------------------
+
+4.1 Anomaly record creation
+
+src/services/verification.service.js creates anomaly_detections rows with
+fields including organization_id, project_id, expense_id, proof_url,
+anomaly_text, optional proof_details, verification_status='pending', and
+alert_message_status='pending'. Receipt rows rely on the table default
+proof_type='expense_document'.
+
+Receipt anomaly types actively created by this service:
+  DUPLICATE_RECEIPT
+  FORGERY_DETECTED
+  PRICE_MISMATCH
+  CONTEXT_MISMATCH
+  FAKE_VENDOR_DETECTED
+  VENDOR_ADDRESS_MISMATCH
+
+The following delivery-related text labels are defined in alert.cron.js but no
+active writer for them was found:
+  MISSING_DELIVERY_PHOTO
+
+Delivery anomaly writers in src/services/delivery-verification.service.js:
+  DELIVERY_LOCATION_MISSING
+  DELIVERY_EDITING_SOFTWARE
+  DELIVERY_BILL_UNAVAILABLE
+  DELIVERY_PHOTO_MISMATCH
+  DELIVERY_AI_REVIEW_REQUIRED
+  DELIVERY_AI_EDITING_SUSPECTED
+
+CALCULATION_ERROR is also translated by alert.cron.js but has no active writer
+in the inspected receipt verification service.
+
+4.2 Alert queueing
+
+src/services/alert.cron.js
+  - Starts when imported by src/server.js.
+  - Runs every 5 seconds.
+  - Reads pending alert rows created at least 15 seconds earlier, joins expense
+    and organization data, and groups by expense and proof_type. A receipt
+    alert and a delivery alert for the same expense are separate groups.
+  - Translates known anomaly codes to Marathi and includes organization,
+    project, expense title, and amount in the alert body.
+  - If proof_details is present and parses, adds marathi_analysis text before
+    the translated system flags.
+  - Inserts one notification_queue row with guest_token='BROADCAST', title,
+    body, and organization/project URL.
+  - Updates matching anomaly alert_message_status to 'sent'.
+  - "sent" here means queued for FCM, not confirmed delivered to a device.
+  - It does not group by delivery_id. Multiple anomalous photos under the same
+    expense/type may be grouped together, and MAX(proof_details) can select
+    only one photo's detailed AI analysis for the alert.
+  - The expected minimum alert wait is about 15 seconds, plus the 0-5 second
+    cron polling delay, plus push-worker polling/network time.
+
+Other related reader:
+  src/controllers/organization.controller.js - getPendingAnomalies
+  - GET /api/organization/:orgId/anomalies returns anomaly rows whose
+    verification_status is pending, newest first. It does not itself perform
+    verification or send alerts.
+
+4.3 FCM queue delivery
+
+src/services/push.worker.js
+  - Initializes Firebase Admin from the hosted secret path when present, else
+    from src/config/firebase-service-account.json. Credential contents are
+    intentionally excluded from this document.
+  - Polls notification_queue every 10 seconds; each pass reads up to 50 pending
+    tasks.
+  - Selects subscriptions by organization and guest token:
+       BROADCAST -> subscriptions with non-null guest_token (contributors)
+       token value -> that specific contributor
+       null -> subscriptions with null guest_token (organization/admin clients)
+  - Sends notification title/body and a URL payload through Firebase Messaging,
+    in batches of no more than 500 tokens.
+  - Marks the queue row processed after batches complete. If there are no tokens,
+    it still marks the item processed.
+  - Errors are logged by the outer catch. A delivery error can leave the task
+    pending for a later poll; no explicit retry counter/backoff is present here.
+
+Subscription entry point:
+  POST /api/push/subscribe -> src/controllers/push.controller.js subscribe
+  - Stores FCM subscription keyed by guest token and organization.
+  - The push worker's BROADCAST routing sends to contributor subscriptions, not
+    the null-token admin subscriptions.
+
+5. DELIVERY-PHOTO DIFFERENTIATION AND LISTING
+---------------------------------------------
+
+The database and transaction API keep evidence tables and ID domains separate:
+
+  Invoice/receipt:
+    table: expense_documents
+    row identifier: document_id
+    analysis result: verified_proofs_data
+
+  Delivery photo:
+    table: delivery_proofs
+    row identifier: delivery_id
+    analysis result: verified_delivery_data
+
+Current code points:
+  - transaction.controller.getTransactions combines both tables into a
+    response proofs array. It labels items proof_type='invoice' or
+    proof_type='delivery' and uses each table's own ID.
+  - manageExpenseFile explicitly accepts proof_type='invoice' or 'delivery'.
+    It routes uploads to the matching table, starts the corresponding verifier,
+    and processes each delivery image separately.
+  - Deleting a delivery photo resolves only anomaly rows with that
+    delivery_id/proof_type and deletes only the matching delivery row. Invoice
+    deletion is scoped to the invoice row and receipt anomaly category.
+  - public.controller.getPublicProjectTransactions combines expense_documents
+    and delivery_proofs in each expense's proofs array. Each object has id, url,
+    name, and proof_type='invoice' or proof_type='delivery'. The frontend can
+    distinguish the two types. getPublicOrganization does not include expense
+    proof arrays.
+  - ai.service.generateAiContextPayload sends invoice URLs, delivery photo
+    URLs/metadata, verified delivery analyses, and anomaly details to the live
+    assistant as JSON context. It sends URLs as text and does not send the
+    binary image to the live voice stream or create a frontend image-display
+    event. The separate delivery verification call does send the photo bytes to
+    Gemini for its visual analysis.
+
+6. CURRENT SEPARATION RULES AND LIMITS
+--------------------------------------
+
+  Receipt path:
+    expense_documents -> documentProcessor -> runDocumentVerification ->
+    analyzeReceipt/Gemini OCR + OSM -> verified_proofs_data or receipt anomalies
+
+  Delivery path:
+    delivery_proofs -> runDeliveryVerification -> documentProcessor metadata +
+    analyzeDeliveryPhoto (delivery image and latest expense invoice where
+    available) -> verified_delivery_data or delivery anomalies
+
+The two paths share generic S3 retrieval, hashing, anomaly storage, and alert
+transport. They do not share receipt amount/vendor decisions with delivery
+decisions. Delivery verification does not approve expenses or recalculate
+amounts.
+
+Current limitations:
+  - The delivery service does not check duplicate image hashes, geofence against
+    a project, or require a delivery photo for every expense.
+  - AI and EXIF metadata are indicators; neither proves a photo's authenticity
+    or capture location. Unclear AI results create a review anomaly, but the
+    current schema/service has no dedicated failed-analysis retry lifecycle.
+  - A missing invoice creates DELIVERY_BILL_UNAVAILABLE after photo AI analysis.
+    No invoice image is passed when none exists.
+  - The live voice assistant receives URL text and stored analysis, not the
+    underlying image bytes. No automatic picture-rendering event is implemented.
+
+7. IMPLEMENTATION GAPS / FAILURE MODES TO REMEMBER
+-------------------------------------------------
+These are observed current-code details and scope boundaries:
+
+- The new-offline-expense upload path calls
+  runDocumentVerificatio (typo); the exported service is
+  runDocumentVerification. That is a blocking defect in that trigger path.
+- The manage-file receipt upload path has the correct method spelling.
+- Offline-expense uploads and manage-file invoice uploads store all selected
+  invoice files but only attempt to verify the first. Manage-file delivery
+  uploads schedule verification for every accepted image.
+- Unknown proof_type and action values are rejected by manageExpenseFile.
+- Deleting a receipt/delivery record removes its database row, but the shown
+  controller does not delete the corresponding S3 object.
+- The duplicate hash query is global to expense_documents and can be affected by
+  timing/races; it is not a scoped, atomic unique-file claim.
+- EXIF Software substring checks are heuristic. Metadata absence, spoofed/
+  rewritten EXIF, or visual AI analysis is not definitive evidence of image
+  authenticity or capture location.
+- Nominatim errors leave map-match booleans false, which current rule logic
+  interprets as anomalies rather than an indeterminate/retry state.
+- Both verification services log failures without a dedicated failed/retryable
+  database state. Delivery GPS may be stored before its AI analysis fails.
+- The delivery service does not check duplicate hashes or compare coordinates
+  with a project/site boundary.
+- The supplied database structure's expense_documents DDL omits file_hash,
+  delivery_latitude, and delivery_longitude fields used by the receipt verifier;
+  verify the deployed schema has these fields.
+- Push `alert_message_status='sent'` is set once a notification_queue row is
+  inserted, before Firebase delivery is confirmed.
+- The transaction routes do not attach JWT or organization-role middleware in
+  src/routes/transaction.routes.js. Confirm deployment/access controls before
+  treating these operations as protected organization administration.
+- Firebase service-account credentials must remain outside documentation and
+  should be supplied through deployment secrets rather than exposed source.
+
+8. FILE RELATIONSHIP INDEX
+--------------------------
+src/routes/transaction.routes.js
+  Declares offline expense/file endpoints, upload field names, and file limits.
+
+src/middlewares/upload.middleware.js
+  Accepts multipart uploads and writes files to S3; provides file metadata.
+
+src/controllers/transaction.controller.js
+  Creates expense/document/delivery rows, triggers the separate verification
+  paths, returns combined invoice/delivery proof listing, and handles
+  category-scoped proof removal.
+
+src/controllers/public.controller.js
+  getPublicProjectTransactions returns invoice and delivery proof objects with
+  id, url, name, and proof_type ('invoice' or 'delivery') for frontend
+  differentiation. The public organization endpoint does not include proofs.
+
+src/utils/documentProcessor.js
+  Downloads one S3 object, hashes bytes, and extracts EXIF fields.
+
+src/services/verification.service.js
+  Receipt-specific duplicate, forgery, AI/OSM decision rules and database writes.
+
+src/services/delivery-verification.service.js
+  Delivery GPS/software checks, invoice/photo AI comparison, and
+  verified_delivery_data or delivery anomaly writes.
+
+src/services/ai.service.js
+  analyzeReceipt performs OCR/audit and OSM vendor lookup; analyzeDeliveryPhoto
+  compares delivery images with invoice evidence; generateAiContextPayload
+  includes delivery URLs/metadata and linked verified/anomaly data for the live
+  assistant. The live assistant receives URL text and stored analysis, not
+  delivery image bytes.
+
+src/controllers/organization.controller.js
+  getPendingAnomalies returns pending anomaly rows to the dashboard endpoint.
+
+src/services/alert.cron.js
+  Groups pending anomaly records by expense and proof_type, creates Marathi
+  notification queue entries, and marks anomaly alert state as queued/sent.
+
+src/services/push.worker.js
+  Polls notification_queue and dispatches Firebase notifications.
+
+src/controllers/push.controller.js
+  Stores FCM subscriptions consumed by push.worker.
+
+src/config/db.js
+  Creates the shared MySQL pool used by controllers/services.
+
+src/config/firebase-service-account.json
+  Local Firebase Admin credential file. Do not copy its contents into docs.
+
+anomaly-initiation-and-expense-verification-layers.txt
+  Companion inventory of active anomaly codes, verification levels, alert
+  behavior, and relevant limitations.
+
+END OF BLUEPRINT

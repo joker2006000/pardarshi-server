@@ -125,6 +125,72 @@ exports.analyzeReceipt = async (imageBuffer, mimeType, expectedTitle, expectedDe
     }
 };
 
+exports.analyzeDeliveryPhoto = async ({
+    deliveryBuffer,
+    deliveryMimeType,
+    receiptBuffer,
+    receiptMimeType,
+    receiptLineItems,
+    expectedTitle,
+    expectedDescription
+}) => {
+    const prompt = `
+    You are reviewing delivery evidence for a civic transparency expense.
+    Compare the delivery photograph with the invoice/bill supplied (if available)
+    and the expense title "${expectedTitle}" and description "${expectedDescription}".
+    Decide whether visible delivered items reasonably match the bill and expense.
+    Do not infer authenticity from location metadata; metadata is checked separately.
+    Do not claim certainty that an image is genuine. Identify only visible signs of
+    alteration, mismatch, or ambiguity, and request human review when unsure.
+    Use "consistent" only when visible items reasonably match available bill evidence;
+    this is not a guarantee of photo authenticity. Use "mismatch" for a clear conflict
+    and "needs_review" when evidence is ambiguous or insufficient.
+    If no bill image is supplied, use the provided extracted bill items if any and
+    say explicitly that a bill comparison could not be completed when neither is
+    available. Write marathi_analysis in simple, friendly Marathi.
+    `;
+    const deliverySchema = {
+        type: "object",
+        properties: {
+            assessment: { type: "string", enum: ["consistent", "needs_review", "mismatch"] },
+            items_match: { type: "string", enum: ["yes", "no", "unclear", "unavailable"] },
+            visible_tampering: { type: "boolean" },
+            reasons: { type: "array", items: { type: "string" } },
+            marathi_analysis: { type: "string" }
+        },
+        required: ["assessment", "items_match", "visible_tampering", "reasons", "marathi_analysis"]
+    };
+    const input = [{ type: "text", text: prompt }];
+
+    if (receiptLineItems && receiptLineItems.length > 0) {
+        input.push({ type: "text", text: `Previously extracted invoice items: ${JSON.stringify(receiptLineItems)}` });
+    }
+    if (receiptBuffer) {
+        input.push({
+            type: receiptMimeType === 'application/pdf' ? 'document' : 'image',
+            data: receiptBuffer.toString("base64"),
+            mime_type: receiptMimeType
+        });
+    }
+    input.push({
+        type: "image",
+        data: deliveryBuffer.toString("base64"),
+        mime_type: deliveryMimeType
+    });
+
+    try {
+        const interaction = await ai.interactions.create({
+            model: "gemini-3.5-flash-lite",
+            input,
+            response_format: { type: "text", mime_type: "application/json", schema: deliverySchema }
+        });
+        return JSON.parse(interaction.output_text);
+    } catch (error) {
+        console.error("Delivery Photo Gemini Error:", error);
+        throw new Error("Delivery photo AI analysis failed");
+    }
+};
+
 // ============================================================================
 // 2. LIVE VOICE & DATA ASSISTANT CONTEXT PAYLOAD GENERATOR
 // ============================================================================
@@ -144,6 +210,7 @@ exports.generateAiContextPayload = async (organization_id, project_id = null) =>
             [expenses],
             [verifiedProofs],
             [verifiedDeliveries],
+            [deliveryProofs],
             [anomalies],
             [announcements],
             [reports]
@@ -199,20 +266,31 @@ exports.generateAiContextPayload = async (organization_id, project_id = null) =>
                  FROM verified_delivery_data WHERE organization_id = ? ${projectFilter}`, 
                 queryParams
             ),
-            // 8. Anomaly Detections (Flags & Marathi Audit Explanations)
+            // 8. Delivery Photo Metadata
             connection.query(
-                `SELECT anomaly_id, project_id, expense_id, proof_url, anomaly_text, 
+                `SELECT dp.delivery_id, dp.expense_id, e.project_id,
+                        e.title AS expense_title, e.description AS expense_description, e.amount AS expense_amount,
+                        dp.file_url, dp.file_name, dp.file_type, dp.latitude, dp.longitude, dp.uploaded_at
+                 FROM delivery_proofs dp
+                 JOIN expenses e ON e.expense_id = dp.expense_id
+                 WHERE e.organization_id = ? ${expProjectFilter}
+                 ORDER BY dp.uploaded_at DESC`,
+                queryParams
+            ),
+            // 9. Anomaly Detections (Flags & Marathi Audit Explanations)
+            connection.query(
+                `SELECT anomaly_id, project_id, expense_id, proof_type, document_id, delivery_id, proof_url, anomaly_text,
                         proof_details, verification_status, alert_message_status, created_at 
                  FROM anomaly_detections WHERE organization_id = ? ${projectFilter} ORDER BY created_at DESC`, 
                 queryParams
             ),
-            // 9. Public Announcements
+            // 10. Public Announcements
             connection.query(
                 `SELECT a.announcement_id, a.project_id, a.expense_id, a.text_information, a.created_at
                  FROM announcements a WHERE a.organization_id = ? AND a.status = 'show' ${annProjectFilter} ORDER BY a.created_at DESC`,
                 queryParams
             ),
-            // 10. Active Citizen Disputes / Reports
+            // 11. Active Citizen Disputes / Reports
             connection.query(
                 `SELECT report_id, project_id, expense_id AS related_expense_id, contribution_id AS related_contribution_id, 
                         subject, status, priority, resolved_at, created_at 
@@ -220,6 +298,27 @@ exports.generateAiContextPayload = async (organization_id, project_id = null) =>
                 queryParams
             )
         ]);
+
+        const verifiedDeliveryIds = new Set(verifiedDeliveries.map(delivery => String(delivery.delivery_id)));
+        const deliveryAnomaliesById = new Map();
+        anomalies.forEach(anomaly => {
+            if (anomaly.proof_type !== 'delivery_proof' || anomaly.delivery_id === null) return;
+            const deliveryId = String(anomaly.delivery_id);
+            if (!deliveryAnomaliesById.has(deliveryId)) deliveryAnomaliesById.set(deliveryId, []);
+            deliveryAnomaliesById.get(deliveryId).push(anomaly);
+        });
+        const mappedDeliveryProofs = deliveryProofs.map(delivery => {
+            const deliveryId = String(delivery.delivery_id);
+            const deliveryAnomalies = deliveryAnomaliesById.get(deliveryId) || [];
+            return {
+                ...delivery,
+                verification_status: verifiedDeliveryIds.has(deliveryId)
+                    ? 'verified'
+                    : deliveryAnomalies.length > 0 ? 'anomaly' : 'pending',
+                anomaly_ids: deliveryAnomalies.map(anomaly => anomaly.anomaly_id),
+                anomaly_types: deliveryAnomalies.map(anomaly => anomaly.anomaly_text)
+            };
+        });
 
         const org = orgData[0] || {};
         const targetProj = targetProjData[0] || null;
@@ -419,6 +518,7 @@ exports.generateAiContextPayload = async (organization_id, project_id = null) =>
                     ...vd,
                     ai_analysis: safeJsonParse(vd.ai_analysis)
                 })),
+                delivery_proofs: mappedDeliveryProofs,
                 anomaly_detections: anomalies.map(an => ({
                     ...an,
                     proof_details: safeJsonParse(an.proof_details)

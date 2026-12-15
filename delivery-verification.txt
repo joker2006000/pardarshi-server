@@ -1,0 +1,103 @@
+PARDARSHI DELIVERY-PROOF VERIFICATION
+======================================
+
+Purpose
+-------
+This document records the delivery-photo verification flow added to the server
+and explains how it stays separate from invoice/receipt verification. Delivery
+photos and invoices remain different evidence types; a delivery photo is never
+used to approve or calculate an expense amount.
+
+Delivery-photo upload and verification
+--------------------------------------
+The existing endpoint remains:
+  POST /api/transactions/expense/:expense_id/manage-file
+
+It accepts action=upload, proof_type=delivery, and up to five files in the
+"documents" field. Delivery uploads must be JPEG, PNG, WebP, HEIC, or HEIF
+images. Each image is saved in delivery_proofs, and each saved delivery_id is
+scheduled for its own background verification. There is no background job for
+expenses without a delivery photo, so missing delivery photos do not create
+alerts.
+
+For each uploaded photo, the delivery-specific service:
+  1. Downloads the photo from S3 and calculates a SHA-256 hash.
+  2. Reads EXIF GPS coordinates and the Software tag. Missing or invalid GPS
+     coordinates are stored as NULL and become a review anomaly. Known editing
+     software tags are treated as indicators for review, not conclusive proof
+     that a photo was forged.
+  3. Finds an invoice already attached to the same expense. If available, its
+     image/PDF and any saved OCR line items are sent with the delivery photo to
+     the delivery-specific Gemini analysis. The prompt compares visible items
+     with the bill, expense title, and description. If no bill is attached, the
+     AI still analyzes the photo against the expense description and records
+     that bill comparison was unavailable.
+  4. Stores extracted coordinates on the delivery row, then only after AI
+     analysis succeeds writes delivery anomalies to the shared anomaly_detections
+     table or a clean result to verified_delivery_data.
+     Clean results keep the AI response, comparison availability, GPS/software
+     metadata, and image hash in ai_analysis. The AI assessment of "consistent"
+     means the visible items agree with available expense evidence; it does not
+     certify that the photo itself is authentic.
+  5. Does not change the expense amount, payment status, or invoice approval.
+
+Delivery anomaly records use proof_type='delivery_proof', delivery_id, and
+delivery-specific anomaly_text values. Possible alert reasons include missing
+GPS, a known editing-software tag, unavailable bill comparison, item mismatch,
+an inconclusive AI result, or visible editing concerns. Every alert-eligible
+delivery anomaly includes the completed AI analysis in proof_details. If AI
+analysis fails, the service logs the failure and does not create an alert.
+
+Invoice/receipt verification
+----------------------------
+Invoice uploads continue to use expense_documents and the existing
+runDocumentVerification service. That service performs receipt OCR, amount and
+context checks, and vendor/address checks; clean receipt results use
+verified_proofs_data, while anomalies use the same anomaly_detections table
+with proof_type='expense_document'. Invoice verification does not call the
+delivery-photo analyzer.
+
+This delivery change does not repair or otherwise change the separate existing
+offline-expense receipt trigger typo documented in the server blueprint.
+
+Alerts and deletion boundaries
+------------------------------
+The existing alert worker groups anomalies by expense and proof_type. Marathi
+alerts identify the organization, project (or General Account), expense title,
+amount, proof category, AI summary, and applicable reason texts. Receipt and
+delivery anomalies can coexist for the same expense and are queued separately
+by their proof category.
+
+Deleting a delivery proof marks only anomaly rows for that delivery_id as
+resolved for alerting and deletes only that expense's delivery_proofs row.
+Deleting an invoice updates only receipt-category anomaly rows for that
+expense_documents row. The corresponding verified-delivery rows are removed by
+the documented database foreign key.
+
+Limits and operational notes
+----------------------------
+- EXIF can be removed or falsified; coordinates and editing-software tags are
+  evidence signals, not proof of where or how a photo was created.
+- AI visual comparison is fallible and cannot establish photographic
+  authenticity with certainty. Inconclusive outcomes are sent for human review.
+- Delivery analysis failures are logged. The current schema has no dedicated
+  retry/status column for a failed delivery analysis, and a failure does not
+  trigger an alert because alerts require a completed AI analysis.
+- The implementation uses the delivery_proofs latitude/longitude columns,
+  verified_delivery_data, and anomaly_detections proof_type/delivery_id columns
+  already specified in the supplied database structure. It adds no migration.
+- The provided SQL structure should be applied to the deployed database before
+  enabling this code if those documented columns/tables are not already present.
+
+Implementation files
+--------------------
+- src/controllers/transaction.controller.js: delivery upload scheduling and
+  proof-type isolation for file operations.
+- src/services/delivery-verification.service.js: GPS/software checks, invoice
+  association, anomaly/result persistence.
+- src/services/ai.service.js: independent multimodal delivery-vs-invoice
+  analysis function.
+- src/utils/documentProcessor.js: shared S3 download/hash and additive EXIF
+  Software-tag extraction.
+- src/services/alert.cron.js: proof-category grouping and Marathi delivery
+  reason messages.

@@ -24,15 +24,17 @@ exports.processDocument = async (fileKey) => {
         let isForged = false;
         let latitude = null;
         let longitude = null;
+        let software = null;
 
         try {
             const exifData = await exifr.parse(buffer, { gps: true, tiff: true });
             if (exifData) {
-                const software = (exifData.Software || '').toLowerCase();
-                if (software.includes('photoshop') || software.includes('canva') || software.includes('snapseed')) {
+                software = exifData.Software || null;
+                const softwareTag = String(software || '').toLowerCase();
+                if (softwareTag.includes('photoshop') || softwareTag.includes('canva') || softwareTag.includes('snapseed')) {
                     isForged = true;
                 }
-                if (exifData.latitude && exifData.longitude) {
+                if (Number.isFinite(exifData.latitude) && Number.isFinite(exifData.longitude)) {
                     latitude = exifData.latitude;
                     longitude = exifData.longitude;
                 }
@@ -41,7 +43,7 @@ exports.processDocument = async (fileKey) => {
             console.warn("No EXIF data found or file is not an image.");
         }
 
-        return { buffer, fileHash, isForged, latitude, longitude };
+        return { buffer, fileHash, isForged, latitude, longitude, software };
     } catch (error) {
         console.error("Document Processing Error:", error);
         throw new Error("Failed to process document metadata");

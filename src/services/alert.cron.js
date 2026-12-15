@@ -9,6 +9,11 @@ const anomalyTranslations = {
     'DUPLICATE_RECEIPT': "ही पावती यापूर्वीच दुसऱ्या खर्चासाठी वापरण्यात आली आहे.",
     'MISSING_DELIVERY_PHOTO': "सामान मिळाल्याचा पुरावा जोडलेला नाही.",
     'DELIVERY_PHOTO_MISMATCH': "पावतीवर लिहिलेले सामान आणि डिलिव्हरी नंतर काढलेल्या फोटोमधील सामान वेगळे दिसत आहे.",
+    'DELIVERY_LOCATION_MISSING': "डिलिव्हरी फोटोमध्ये ठिकाणाचे GPS निर्देशांक उपलब्ध नाहीत.",
+    'DELIVERY_EDITING_SOFTWARE': "फोटोच्या माहितीमध्ये फोटो-संपादन सॉफ्टवेअरचा उल्लेख आढळला आहे; कृपया तपासून पाहा.",
+    'DELIVERY_BILL_UNAVAILABLE': "डिलिव्हरी फोटोची बिलाशी तुलना करता आली नाही, कारण या खर्चासाठी बिल उपलब्ध नाही.",
+    'DELIVERY_AI_REVIEW_REQUIRED': "AI तपासणीत फोटो आणि बिलाबद्दल खात्रीशीर निष्कर्ष मिळाला नाही; कृपया स्वतः तपासा.",
+    'DELIVERY_AI_EDITING_SUSPECTED': "फोटोमध्ये बदल केल्याची दृश्य चिन्हे AI तपासणीत दिसली; कृपया पुन्हा तपासा.",
     'FAKE_VENDOR_DETECTED': "पावतीवरील दुकान/संस्था गुगल मॅप्स (Google Maps) वर अस्तित्वात नसल्याचे निदर्शनास आले आहे.",
     'VENDOR_ADDRESS_MISMATCH': "पावतीवरील दुकानाचा पत्ता आणि गुगल मॅप्स (Google Maps) वरील अधिकृत पत्ता जुळत नाही."
 };
@@ -21,7 +26,7 @@ cron.schedule('*/5 * * * * *', async () => {
     try {
         const [groupedAnomalies] = await connection.query(`
             SELECT 
-                ad.expense_id, ad.organization_id, ad.project_id,
+                ad.expense_id, ad.organization_id, ad.project_id, ad.proof_type,
                 o.name AS organization_name, o.slug AS org_slug,
                 COALESCE(op.name, 'General Account') AS project_name,
                 e.title AS expense_title, e.amount AS expense_amount,
@@ -34,11 +39,11 @@ cron.schedule('*/5 * * * * *', async () => {
             JOIN expenses e ON ad.expense_id = e.expense_id
             WHERE ad.alert_message_status = 'pending' 
             AND ad.created_at <= NOW() - INTERVAL 15 SECOND
-            GROUP BY ad.expense_id, ad.organization_id, ad.project_id, o.name, o.slug, op.name, e.title, e.amount
+            GROUP BY ad.expense_id, ad.organization_id, ad.project_id, ad.proof_type, o.name, o.slug, op.name, e.title, e.amount
         `); //[cite: 3]
 
         for (const alertGroup of groupedAnomalies) {
-            const anomalyTypes = [...new Set(alertGroup.anomaly_texts.split(','))]; 
+            const anomalyTypes = [...new Set((alertGroup.anomaly_texts || '').split(',').filter(Boolean))];
             const anomalyIds = alertGroup.anomaly_ids.split(','); //[cite: 3]
             
             // Format the system-generated hardcoded reasons
@@ -56,17 +61,16 @@ cron.schedule('*/5 * * * * *', async () => {
                         ? JSON.parse(alertGroup.proof_details_json) 
                         : alertGroup.proof_details_json;      
                     if (parsedDetails && parsedDetails.marathi_analysis) {
-                        // Format with spacing so it sits cleanly above the numbered list
-                        aiDetailedFeedback = `${parsedDetails.marathi_analysis}\nतांत्रिक त्रुटी (System Flags):\n`;
+                        aiDetailedFeedback = `${parsedDetails.marathi_analysis}\nतपासणीत दिसलेले मुद्दे:\n`;
                     }
                 } catch (jsonErr) {
                     console.error("Failed to parse proof_details JSON for push notification:", jsonErr);
                 }
             }
             
-            const pushTitle = "⚠️ दखल घ्या (Alert)"; //[cite: 3]
-            // RESTRUCTURED BODY: Intro -> AI Analysis -> Hardcoded Numbered List
-            const pushBody = `${alertGroup.organization_name} च्या '${alertGroup.project_name}' मधील '${alertGroup.expense_title}'च्या खर्चाच्या पावतीत त्रुटी आढळल्या आहेत:\n${aiDetailedFeedback}${marathiReasons}`;
+            const pushTitle = "⚠️ कृपया तपासा"; //[cite: 3]
+            const proofLabel = alertGroup.proof_type === 'delivery_proof' ? 'डिलिव्हरी फोटो' : 'खर्चाच्या बिल/पावती';
+            const pushBody = `${alertGroup.organization_name} — प्रकल्प: ${alertGroup.project_name}. खर्च: ${alertGroup.expense_title} (₹${alertGroup.expense_amount}). ${proofLabel} तपासणी:\n${aiDetailedFeedback}${marathiReasons}`;
             
             const pushUrl = alertGroup.project_id ? `/project?org=${alertGroup.org_slug}` : `/org?org=${alertGroup.org_slug}`; //[cite: 3]
 

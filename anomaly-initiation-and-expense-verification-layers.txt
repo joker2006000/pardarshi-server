@@ -1,0 +1,196 @@
+PARDARSHI ANOMALY INITIATION AND EXPENSE VERIFICATION LAYERS
+===========================================================
+
+Purpose and scope
+----------------
+This note describes when the current server code initiates invoice and delivery
+anomalies, and how an expense moves through its verification layers. It records
+what the inspected code does, not what the system ought to do. It does not
+change or prescribe code.
+
+Evidence categories and shared records
+---------------------------------------
+Invoice / bill / receipt:
+  - File row: expense_documents
+  - AI clean-result row: verified_proofs_data
+  - Anomaly category: proof_type='expense_document'
+
+Delivery photo:
+  - File row: delivery_proofs
+  - AI clean-result row: verified_delivery_data
+  - Anomaly category: proof_type='delivery_proof', linked by delivery_id
+
+Both kinds of anomalies use anomaly_detections. The database structure defines
+proof_type, document_id, delivery_id, proof_url, anomaly_text, proof_details,
+verification_status, and alert_message_status. Receipt anomaly inserts rely on
+the table's default proof_type; delivery anomaly inserts set proof_type and
+delivery_id explicitly.
+
+Expense verification layers
+----------------------------
+
+LEVEL 1 - Expense and evidence registration
+  - The expense records the organization, optional project, title, description,
+    amount, payment details, and expense status.
+  - Invoices and delivery photos are separate evidence types and are stored in
+    separate tables. A delivery photo is not used to calculate the invoice
+    amount.
+  - The shared manage-file endpoint accepts proof_type='invoice' or
+    proof_type='delivery'. It rejects other values.
+
+LEVEL 2 - Verification trigger and coverage
+  - Adding an offline expense stores all attached invoice files, but schedules
+    verification only for the first file. In the inspected code this trigger
+    calls runDocumentVerificatio (missing the final "n"), while the exported
+    method is runDocumentVerification. Therefore this route does not
+    successfully start receipt verification as written.
+  - Uploading invoice files to an existing expense through manage-file stores
+    all files but verifies only the first file in that request.
+  - Uploading delivery photos through manage-file schedules a separate
+    verification for each image.
+  - There is no job that creates an anomaly merely because an expense has no
+    delivery photo. MISSING_DELIVERY_PHOTO is a translation label only; no
+    active writer for it was found.
+
+LEVEL 3 - File and metadata checks
+  Invoice:
+  - The shared document processor downloads the file from S3, calculates its
+    SHA-256 hash, and attempts to read EXIF metadata.
+  - A Software tag containing "photoshop", "canva", or "snapseed" sets the
+    processor's forgery indicator.
+  - Invoice GPS absence is not an active receipt anomaly condition.
+
+  Delivery:
+  - Delivery uploads are restricted to image MIME types JPEG, PNG, WebP, HEIC,
+    and HEIF.
+  - The verifier downloads each image, calculates a SHA-256 hash, reads GPS and
+    Software metadata, and stores valid latitude/longitude on delivery_proofs.
+  - Coordinates must be numeric and within latitude/longitude ranges. Missing
+    or invalid coordinates initiate DELIVERY_LOCATION_MISSING.
+  - Software tags matching Photoshop, Canva, Snapseed, Lightroom, PicsArt, GIMP,
+    Facetune, Pixlr, or Photopea initiate DELIVERY_EDITING_SOFTWARE.
+  - These are metadata signals. GPS can be removed or falsified, and an editor
+    tag alone does not establish that the image was manipulated.
+
+LEVEL 4 - AI and evidence comparison
+  Invoice:
+  - Gemini analyzes the invoice or receipt image/PDF for vendor/address, date,
+    total, tax, line items, context match, and Marathi analysis.
+  - OpenStreetMap Nominatim is queried using extracted vendor/address
+    information. The AI and map results feed the receipt anomaly rules below.
+
+  Delivery:
+  - The verifier selects the latest invoice file attached to the same expense.
+    It sends that bill image/PDF, any previously stored OCR line items, the
+    delivery image, and expense title/description to the delivery-specific
+    Gemini analysis.
+  - If no invoice is attached, Gemini still analyzes the delivery image against
+    the expense description. The result records comparison_available=false and
+    the verifier initiates DELIVERY_BILL_UNAVAILABLE.
+  - AI checks visible item consistency and visible signs of tampering, and can
+    return a needs-review outcome. AI visual analysis cannot prove a photo's
+    authenticity or physical capture location.
+
+LEVEL 5 - Anomaly initiation rules
+  Each code below is the value stored in anomaly_detections.anomaly_text.
+
+  Invoice / receipt anomalies:
+  - DUPLICATE_RECEIPT
+      Initiated when the calculated hash matches a file_hash already found in
+      expense_documents. The check is global to that table, not scoped to the
+      organization or expense. It returns before Gemini is called.
+  - FORGERY_DETECTED
+      Initiated when the processor's Software-tag heuristic matches Photoshop,
+      Canva, or Snapseed. This row is inserted before Gemini runs; processing
+      then continues to AI analysis.
+  - PRICE_MISMATCH
+      Initiated when the absolute difference between the claimed expense amount
+      and Gemini's extracted total_amount is greater than ₹1.00.
+  - CONTEXT_MISMATCH
+      Initiated when Gemini returns context_match=false for the receipt items
+      versus the expense title/description.
+  - FAKE_VENDOR_DETECTED
+      Initiated when maps_vendor_found=false after the vendor lookup.
+  - VENDOR_ADDRESS_MISMATCH
+      Initiated when maps_address_match=false.
+
+  Delivery-photo anomalies:
+  - DELIVERY_LOCATION_MISSING
+      Initiated when valid EXIF GPS latitude/longitude are absent.
+  - DELIVERY_EDITING_SOFTWARE
+      Initiated when the delivery photo Software tag matches the configured
+      editor-name heuristic.
+  - DELIVERY_BILL_UNAVAILABLE
+      Initiated when no invoice row exists for the expense.
+  - DELIVERY_PHOTO_MISMATCH
+      Initiated when Gemini says items_match='no' or assessment='mismatch'.
+  - DELIVERY_AI_REVIEW_REQUIRED
+      Initiated when Gemini's result is not a clear items_match='yes' and
+      assessment='consistent', except a clear mismatch uses the code above.
+  - DELIVERY_AI_EDITING_SUSPECTED
+      Initiated when Gemini returns visible_tampering=true.
+
+  Delivery anomalies are written only after the Gemini call completes. Multiple
+  applicable reasons create separate anomaly_detections rows with the same
+  delivery_id and full AI proof_details. If the AI or file-processing call
+  fails, the service logs an error and does not create an anomaly or a dedicated
+  failed/retry record.
+
+  Defined alert translations without an active writer in the inspected
+  verification services:
+  - MISSING_DELIVERY_PHOTO
+  - CALCULATION_ERROR
+
+LEVEL 6 - Clean verification result
+  - Invoice: if no amount/context/vendor/address anomaly was detected and the
+    processor did not flag the image, the verifier sets expenses.status to
+    'approved' and inserts the AI result into verified_proofs_data.
+  - Delivery: if no delivery anomaly reason was found, the verifier inserts the
+    AI result and delivery_id into verified_delivery_data.
+  - Delivery verification does not approve the expense, change its amount, or
+    change payment status.
+  - Receipt anomalies do not explicitly change expenses.status in the
+    verification service. A pending expense can therefore remain pending when
+    anomalies are recorded.
+
+LEVEL 7 - Alert creation
+  - alert.cron polls pending anomaly rows, waits at least 15 seconds, and groups
+    by expense and proof_type. A receipt group and a delivery group for the same
+    expense are kept separate.
+  - It uses proof_details.marathi_analysis when available and adds Marathi
+    reason text, organization/project, expense title, and amount.
+  - It groups by expense and proof_type, not by delivery_id. Multiple delivery
+    photos with anomalies for one expense can be grouped into one alert; the
+    query selects MAX(proof_details), so the alert may show only one of those
+    photos' detailed AI analyses.
+  - It inserts a notification_queue row. It marks anomaly alert status as
+    'sent' once queued; this does not confirm delivery to a device.
+  - Receipt duplicate/forgery rows can lack proof_details and can be created
+    before Gemini has succeeded. Those rows can consequently be alerted without
+    a completed AI analysis. This differs from delivery anomaly creation.
+
+LEVEL 8 - Review status
+  - anomaly_detections stores verification_status as pending, verified, or
+    rejected and alert_message_status as pending, sent, or failed.
+  - The organization anomaly read endpoint exposes pending anomalies. The
+    verification services do not themselves resolve an anomaly or implement a
+    human-review decision workflow.
+
+Important accuracy and schema caveats
+--------------------------------------
+- Duplicate receipt detection is hash-based; metadata editor checks are
+  heuristics. Neither one proves fraud.
+- The receipt verifier does not act on Gemini's anomaly_flags array and does not
+  write CALCULATION_ERROR in the inspected implementation.
+- An OpenStreetMap lookup failure leaves the map booleans false; the receipt
+  verifier can then treat the lookup failure as fake-vendor/address anomalies.
+- Delivery coordinates are checked for presence and numeric range, not matched
+  against a project/site geofence.
+- No duplicate-delivery-image check is implemented in the inspected delivery
+  verifier.
+- The supplied database structure defines delivery GPS fields and the shared
+  anomaly columns. However, its expense_documents definition does not list the
+  file_hash, delivery_latitude, or delivery_longitude columns that the current
+  receipt verifier queries/updates. If the deployed schema matches the supplied
+  DDL exactly, those receipt SQL statements require columns not shown there.
+- No source code was changed while preparing this document.

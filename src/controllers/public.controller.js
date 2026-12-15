@@ -118,9 +118,15 @@ exports.getPublicProjectTransactions = async (req, res) => {
                     e.category, e.payment_mode, e.status, e.created_at, e.updated_at,
                     u.name AS creator_name,
                     u.profile_pic_url AS creator_picture,
-                    (SELECT JSON_ARRAYAGG(JSON_OBJECT('id', d.document_id, 'url', d.file_url, 'name', d.file_name)) 
-                     FROM expense_documents d 
-                     WHERE d.expense_id = e.expense_id) AS proofs
+                    (SELECT JSON_ARRAYAGG(JSON_OBJECT('id', id, 'url', file_url, 'name', file_name, 'proof_type', proof_type))
+                     FROM (
+                         SELECT document_id AS id, file_url, file_name, 'invoice' AS proof_type, expense_id
+                         FROM expense_documents
+                         UNION ALL
+                         SELECT delivery_id AS id, file_url, file_name, 'delivery' AS proof_type, expense_id
+                         FROM delivery_proofs
+                     ) combined_proofs
+                     WHERE combined_proofs.expense_id = e.expense_id) AS proofs
              FROM expenses e
              LEFT JOIN users u ON e.created_by = u.user_id
              WHERE e.project_id = ? AND e.status != 'rejected' 
