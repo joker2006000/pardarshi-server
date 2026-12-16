@@ -14,7 +14,7 @@ router.post('/simulate-deduction', async (req, res) => {
         const pushUrl = project_id ? `/project?org=${orgSlug}` : `/org?org=${orgSlug}`;
         const pushBody = `${orgName} च्या बँक खात्यातून ₹${amount} कट (वजा) झाले आहेत, पण त्याची सिस्टीममध्ये नोंद नाही. कारण: पैसे खात्यातून गेले आहेत, पण यासाठी कोणताही खर्च किंवा पावती अपलोड केलेली नाही.`;
 
-        await db.query(`INSERT INTO notification_queue (organization_id, guest_token, title, body, url, status) VALUES (?, 'BROADCAST', ?, ?, ?, 'pending')`, [organization_id, pushTitle, pushBody, pushUrl]);
+        await db.query(`INSERT INTO notification_queue (organization_id, guest_token, title, body, url, status, is_alarm) VALUES (?, 'BROADCAST', ?, ?, ?, 'pending', 1)`, [organization_id, pushTitle, pushBody, pushUrl]);
         res.status(200).json({ success: true, message: "Simulated deduction queued." });
     } catch (error) {
         res.status(500).json({ success: false, error: "Server Error" });

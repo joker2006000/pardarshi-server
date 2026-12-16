@@ -75,8 +75,8 @@ cron.schedule('*/5 * * * * *', async () => {
             const pushUrl = alertGroup.project_id ? `/project?org=${alertGroup.org_slug}` : `/org?org=${alertGroup.org_slug}`; //[cite: 3]
 
             await connection.query(
-                `INSERT INTO notification_queue (organization_id, guest_token, title, body, url, status) 
-                 VALUES (?, 'BROADCAST', ?, ?, ?, 'pending')`,
+                `INSERT INTO notification_queue (organization_id, guest_token, title, body, url, status, is_alarm)
+                 VALUES (?, 'BROADCAST', ?, ?, ?, 'pending', 1)`,
                 [alertGroup.organization_id, pushTitle, pushBody, pushUrl]
             ); //[cite: 3]
 

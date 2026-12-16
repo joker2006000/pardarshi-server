@@ -21,7 +21,7 @@ if (getApps().length === 0) {
 
 const processPushQueue = async () => {
     try {
-        const [tasks] = await db.query(`SELECT * FROM notification_queue WHERE status = 'pending' LIMIT 50`);
+        const [tasks] = await db.query(`SELECT id, is_alarm, organization_id, guest_token, title, body, url FROM notification_queue WHERE status = 'pending' LIMIT 50`);
         if (tasks.length === 0) return;
 
       for (const task of tasks) {
@@ -46,15 +46,32 @@ const processPushQueue = async () => {
                 const chunkSize = 500;
                 for (let i = 0; i < tokens.length; i += chunkSize) {
                     const tokenBatch = tokens.slice(i, i + chunkSize);
-                    await getMessaging().sendEachForMulticast({
-                        tokens: tokenBatch,
-                        notification: { title: task.title, body: task.body },
-                        android: {
-                            priority: 'high',
-                            notification: { channelId: 'default', sound: 'default', visibility: 'public', priority: 'max' }
-                        },
-                        data: { url: task.url || '/mobile-start' }
-                    });
+                    if (Number(task.is_alarm) === 1) {
+                        await getMessaging().sendEachForMulticast({
+                            tokens: tokenBatch,
+                            data: {
+                                alarm: 'true',
+                                title: String(task.title || 'Pardarshi Alert'),
+                                body: String(task.body || ''),
+                                url: String(task.url || '/mobile-start'),
+                                task_id: String(task.id || '')
+                            },
+                            android: {
+                                priority: 'high',
+                                ttl: 300 * 1000
+                            }
+                        });
+                    } else {
+                        await getMessaging().sendEachForMulticast({
+                            tokens: tokenBatch,
+                            notification: { title: task.title, body: task.body },
+                            android: {
+                                priority: 'high',
+                                notification: { channelId: 'default', sound: 'default', visibility: 'public', priority: 'max' }
+                            },
+                            data: { url: task.url || '/mobile-start' }
+                        });
+                    }
                 }
             }
             
