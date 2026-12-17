@@ -1,5 +1,4 @@
 const { GoogleGenAI } = require("@google/genai");
-const axios = require('axios'); // 100% Free OpenStreetMap client
 const db = require('../config/db');
 
 const ai = new GoogleGenAI({
@@ -19,8 +18,228 @@ const safeJsonParse = (data) => {
     }
 };
 
+const extractGoogleMapsSources = (interaction) => {
+    const sources = [];
+    for (const step of interaction.steps || []) {
+        for (const content of step.content || []) {
+            for (const annotation of content.annotations || []) {
+                if (annotation.type === 'place_citation') {
+                    sources.push({
+                        name: annotation.name || '',
+                        url: annotation.url || '',
+                        place_id: annotation.place_id || '',
+                        address: annotation.address || annotation.formatted_address || ''
+                    });
+                }
+            }
+        }
+
+        if (step.type === 'google_maps_result') {
+            for (const result of step.result || []) {
+                for (const place of result.places || []) {
+                    sources.push({
+                        name: place.name || '',
+                        url: place.url || '',
+                        place_id: place.place_id || '',
+                        address: place.address || place.formatted_address || ''
+                    });
+                }
+            }
+        }
+    }
+
+    return sources.filter((source, index, allSources) =>
+        allSources.findIndex(item =>
+            item.url === source.url &&
+            item.place_id === source.place_id &&
+            item.name === source.name &&
+            item.address === source.address
+        ) === index
+    );
+};
+
+// Search for a cited Google Maps place using the OCR-extracted receipt address.
+exports.searchVendorLocation = async ({
+    vendorName,
+    vendorStreet,
+    vendorCity,
+    vendorDistrict,
+    vendorState,
+    vendorPincode
+}) => {
+    const cleanVendorName = String(vendorName || '').trim();
+
+    if (!cleanVendorName || cleanVendorName.toLowerCase() === 'unknown') {
+        return {
+            maps_vendor_found: false,
+            maps_address_match: false,
+            maps_match_reason: 'Vendor name is missing or unknown.',
+            matched_place_name: '',
+            matched_place_address: '',
+            google_maps_sources: []
+        };
+    }
+
+    const expectedAddress = [
+        cleanVendorName,
+        vendorStreet,
+        vendorCity,
+        vendorDistrict,
+        vendorState,
+        vendorPincode
+    ].filter(part => part && String(part).trim()).join(', ');
+
+    const prompt = `
+    Search Google Maps for this exact vendor or business and compare it with the printed receipt address.
+
+    Vendor name: "${cleanVendorName}"
+    Printed address: "${expectedAddress}"
+    Street: "${vendorStreet || ''}"
+    City/Town/Taluka: "${vendorCity || ''}"
+    District: "${vendorDistrict || ''}"
+    State: "${vendorState || ''}"
+    Pincode: "${vendorPincode || ''}"
+
+    Rules:
+    - Set maps_vendor_found true only when Google Maps contains a credible match for the printed vendor name.
+    - Set maps_address_match true only when the matching Google Maps place address reasonably matches the complete printed address.
+    - Compare street/building, city/town/taluka, district, state, and pincode.
+    - Do not infer success if only the vendor name or only the pincode matches.
+    - If information is missing or no credible Google Maps place is found, set maps_vendor_found false and maps_address_match false.
+    - Keep match_reason short and factual.
+    `;
+
+    const vendorSearchSchema = {
+        type: 'object',
+        properties: {
+            maps_vendor_found: { type: 'boolean' },
+            maps_address_match: { type: 'boolean' },
+            maps_match_reason: { type: 'string' },
+            matched_place_name: { type: 'string' },
+            matched_place_address: { type: 'string' }
+        },
+        required: [
+            'maps_vendor_found',
+            'maps_address_match',
+            'maps_match_reason',
+            'matched_place_name',
+            'matched_place_address'
+        ]
+    };
+
+    try {
+        const interaction = await ai.interactions.create({
+            model: 'gemini-3.5-flash-lite',
+            input: [{ type: 'text', text: prompt }],
+            tools: [{ type: 'google_maps' }],
+            response_format: {
+                type: 'text',
+                mime_type: 'application/json',
+                schema: vendorSearchSchema
+            }
+        });
+
+        const parsed = safeJsonParse(interaction.output_text);
+        const uniqueSources = extractGoogleMapsSources(interaction);
+
+        return {
+            maps_vendor_found: parsed.maps_vendor_found === true,
+            maps_address_match: parsed.maps_address_match === true,
+            maps_match_reason: parsed.maps_match_reason || '',
+            matched_place_name: parsed.matched_place_name || '',
+            matched_place_address: parsed.matched_place_address || '',
+            google_maps_sources: uniqueSources
+        };
+    } catch (error) {
+        console.warn('Google Maps AI vendor search warning:', error.message);
+        return {
+            maps_vendor_found: false,
+            maps_address_match: false,
+            maps_match_reason: 'Google Maps vendor search could not be completed.',
+            matched_place_name: '',
+            matched_place_address: '',
+            google_maps_sources: []
+        };
+    }
+};
+
+exports.searchMapLocationByCoordinates = async ({ latitude, longitude }) => {
+    if (
+        !Number.isFinite(latitude) ||
+        !Number.isFinite(longitude) ||
+        latitude < -90 || latitude > 90 ||
+        longitude < -180 || longitude > 180
+    ) {
+        return {
+            maps_location_found: false,
+            maps_match_reason: 'Valid photo coordinates are unavailable.',
+            matched_place_name: '',
+            matched_place_address: '',
+            google_maps_sources: []
+        };
+    }
+
+    const prompt = `
+    Use Google Maps to identify the place at these exact photo GPS coordinates.
+    Latitude: ${latitude}
+    Longitude: ${longitude}
+
+    Return a place only when Google Maps provides a credible result for these coordinates.
+    Do not guess or infer a place from nearby general knowledge. If there is no reliable
+    result, set maps_location_found to false. Keep the reason short and factual.
+    `;
+    const locationSchema = {
+        type: 'object',
+        properties: {
+            maps_location_found: { type: 'boolean' },
+            maps_match_reason: { type: 'string' },
+            matched_place_name: { type: 'string' },
+            matched_place_address: { type: 'string' }
+        },
+        required: [
+            'maps_location_found',
+            'maps_match_reason',
+            'matched_place_name',
+            'matched_place_address'
+        ]
+    };
+
+    try {
+        const interaction = await ai.interactions.create({
+            model: 'gemini-3.5-flash-lite',
+            input: [{ type: 'text', text: prompt }],
+            tools: [{ type: 'google_maps' }],
+            response_format: {
+                type: 'text',
+                mime_type: 'application/json',
+                schema: locationSchema
+            }
+        });
+        const parsed = safeJsonParse(interaction.output_text);
+        const sources = extractGoogleMapsSources(interaction);
+        const hasCitedPlace = sources.some(source => source.name && (source.url || source.place_id));
+
+        return {
+            maps_location_found: parsed.maps_location_found === true && hasCitedPlace,
+            maps_match_reason: parsed.maps_match_reason || '',
+            matched_place_name: parsed.matched_place_name || '',
+            matched_place_address: parsed.matched_place_address || '',
+            google_maps_sources: sources
+        };
+    } catch (error) {
+        console.warn('Google Maps AI photo-location search warning:', error.message);
+        return {
+            maps_location_found: false,
+            maps_match_reason: 'Google Maps photo-location search could not be completed.',
+            matched_place_name: '',
+            matched_place_address: '',
+            google_maps_sources: []
+        };
+    }
+};
+
 // ============================================================================
-// 1. EXISTING RECEIPT OCR & OSM VERIFICATION FUNCTION
+// 1. RECEIPT OCR & GOOGLE MAPS VERIFICATION
 // ============================================================================
 exports.analyzeReceipt = async (imageBuffer, mimeType, expectedTitle, expectedDescription) => {
     const prompt = `
@@ -69,54 +288,23 @@ exports.analyzeReceipt = async (imageBuffer, mimeType, expectedTitle, expectedDe
 
         const aiResult = JSON.parse(interaction.output_text);
 
-        let maps_vendor_found = false;
-        let maps_address_match = false;
-
-        if (aiResult.vendor_name && aiResult.vendor_name.toLowerCase() !== "unknown") {
-            const addressParts = [
-                aiResult.vendor_name,
-                aiResult.vendor_city,
-                aiResult.vendor_pincode
-            ].filter(part => part && part.trim() !== "");
-
-            const searchString = addressParts.join(" ");
-            
-            try {
-                const osmUrl = `https://nominatim.openstreetmap.org/search?q=${encodeURIComponent(searchString)}&format=json&addressdetails=1&limit=1`;
-                
-                const osmResponse = await axios.get(osmUrl, {
-                    headers: {
-                        'User-Agent': 'Pardarshi-App/1.0 (student-project@pardarshi.local)'
-                    }
-                });
-
-                const candidates = osmResponse.data;
-
-                if (candidates && candidates.length > 0) {
-                    const place = candidates[0];
-                    maps_vendor_found = true; 
-                    
-                    const addressData = place.address || {};
-                    const scrapedPincode = addressData.postcode || "";
-                    const scrapedCity = (addressData.city || addressData.town || addressData.county || "").toLowerCase();
-                    
-                    const expectedPincode = aiResult.vendor_pincode || "";
-                    const expectedCity = (aiResult.vendor_city || "").toLowerCase();
-
-                    if ((expectedPincode && scrapedPincode === expectedPincode) || 
-                        (expectedCity && scrapedCity.includes(expectedCity))) {
-                        maps_address_match = true;
-                    }
-                }
-            } catch (osmError) {
-                console.warn("OpenStreetMap Search warning:", osmError.message);
-            }
-        }
+        const vendorLocation = await exports.searchVendorLocation({
+            vendorName: aiResult.vendor_name,
+            vendorStreet: aiResult.vendor_street,
+            vendorCity: aiResult.vendor_city,
+            vendorDistrict: aiResult.vendor_district,
+            vendorState: aiResult.vendor_state,
+            vendorPincode: aiResult.vendor_pincode
+        });
 
         return {
             ...aiResult,
-            maps_vendor_found,
-            maps_address_match
+            maps_vendor_found: vendorLocation.maps_vendor_found,
+            maps_address_match: vendorLocation.maps_address_match,
+            maps_match_reason: vendorLocation.maps_match_reason,
+            matched_place_name: vendorLocation.matched_place_name,
+            matched_place_address: vendorLocation.matched_place_address,
+            google_maps_sources: vendorLocation.google_maps_sources
         };
 
     } catch (error) {

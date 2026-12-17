@@ -1,0 +1,133 @@
+PARDARSHI VENDOR LOCATION AND ADDRESS VERIFICATION
+==================================================
+
+Purpose
+-------
+This document describes the current invoice/vendor address verification and
+delivery-photo map lookup. Invoice address checks use Gemini with Google Maps
+grounding. Delivery photos use EXIF GPS coordinates for a separate reverse
+lookup. Neither lookup proves legal vendor identity or that a delivery occurred.
+
+Implementation files
+--------------------
+- src/services/ai.service.js
+  - analyzeReceipt(): invoice OCR and Google Maps vendor lookup
+  - searchMapLocationByCoordinates(): Google Maps lookup for delivery-photo GPS
+- src/services/verification.service.js
+  - runDocumentVerification(): receipt metadata, cited-address checks, anomalies,
+    saved proof details, and expense approval
+- src/services/delivery-verification.service.js
+  - runDeliveryVerification(): photo GPS, invoice context, AI checks, and saved
+    delivery proof details
+- src/utils/documentProcessor.js
+  - Downloads S3 files and extracts file hash, EXIF GPS, and software metadata
+- src/services/alert.cron.js
+  - Sends alerts for pending anomaly records
+
+1. INVOICE / RECEIPT VERIFICATION
+---------------------------------
+
+1.1 OCR and vendor lookup
+
+The receipt verifier downloads the invoice or receipt from S3, calculates its
+SHA-256 hash, and extracts available EXIF metadata. Gemini OCR extracts the
+vendor name, street, city/town/taluka, district, state, pincode, receipt totals,
+line items, and expense-context assessment.
+
+The vendor name and extracted address are submitted to Gemini with the Google
+Maps tool. The response includes AI match claims and, when available, cited
+Google Maps place details such as name, address, URL, and place ID.
+
+1.2 Cited address evidence
+
+The verification service does not accept the AI match booleans alone. Before a
+receipt can pass the vendor/address checks, it requires a cited Maps place that:
+
+- has a stable URL or place ID;
+- has a place name matching the AI-reported matched place name; and
+- has a cited address containing each non-empty OCR address component among
+  street, city, district, state, and pincode.
+
+`maps_vendor_found` and `maps_address_match` in the saved verification result
+represent the AI claims constrained by this citation/address check.
+`maps_ai_vendor_found` and `maps_ai_address_match` retain the original AI claims.
+The matched citation and its details are saved as `maps_evidence_match`, and all
+returned citations remain in `google_maps_sources`.
+
+If cited address evidence is missing or does not contain the extracted address
+components, the vendor/address checks fail and the existing anomaly path is
+used. The receipt is not automatically approved. This remains an automated
+check; the code does not add a separate manual-approval endpoint.
+
+1.3 Other receipt checks and approval
+
+The existing receipt checks remain independent:
+
+- duplicate SHA-256 receipt;
+- EXIF editing-software indicator;
+- claimed amount versus OCR total;
+- expense context versus OCR line items;
+- cited vendor and address match.
+
+An exact duplicate still creates `DUPLICATE_RECEIPT` and exits before OCR or map
+lookup. Forgery, amount, context, vendor, and address anomalies are written to
+`anomaly_detections`. When OCR has run, the complete proof details are saved
+with anomaly records, including the previously created forgery record.
+
+Only a receipt with no anomalies or forgery indicator is automatically approved.
+Its full OCR result, cited Maps evidence, and receipt metadata are saved to
+`verified_proofs_data.information`. The file hash and EXIF GPS coordinates are
+also saved on `expense_documents`.
+
+2. DELIVERY-PHOTO MAP LOOKUP
+----------------------------
+
+The delivery verifier extracts EXIF GPS coordinates from each delivery photo.
+When valid coordinates exist, it sends them to Gemini with the Google Maps tool
+for a reverse place lookup. The result includes a place name/address and any
+Google Maps citations. A location is reported as found only when the AI returns
+a place and the response contains a cited place with a name and URL or place ID.
+
+The delivery analysis saved in `verified_delivery_data.ai_analysis` or
+`anomaly_detections.proof_details` includes:
+
+- `delivery_metadata.latitude` and `delivery_metadata.longitude`;
+- `delivery_metadata.maps_location`, including match reason, place details, and
+  citations;
+- `invoice_map_details`, when a related invoice has saved OCR/map information.
+
+If photo GPS is missing or invalid, the Maps lookup is skipped and the saved map
+result says coordinates are unavailable. The reverse-geocoded place is recorded
+as evidence only; it does not change existing delivery anomaly or approval
+rules, and the code does not compare the photo location to the printed invoice
+address.
+
+3. LOGGING AND FAILURE VISIBILITY
+---------------------------------
+
+Receipt and delivery verification log each major stage to the server console:
+file metadata, duplicate checks, OCR/Maps results, citation checks, anomaly
+decisions, database writes, and failures. Logs include relevant place/address
+details and citation counts, but do not print image bytes.
+
+Receipt Maps lookup failures currently produce false match flags, which enter
+the existing vendor/address anomaly flow. Delivery Maps lookup failures are
+logged and saved as a non-match result; existing delivery checks remain
+unchanged. Review the saved proof details and server logs when diagnosing a
+provider or response-format problem.
+
+4. LIMITATIONS
+--------------
+
+- OCR can misread vendor names, addresses, totals, and line items.
+- Google Maps citations and reverse-geocoded locations are evidence of map
+  results, not proof of legal registration, current business operation, or
+  invoice authenticity.
+- Address matching requires every non-empty OCR address component to appear in
+  the cited address. Differences in spelling, language, or formatting can cause
+  a non-match.
+- Map lookup availability and citation response formats can affect verification.
+- Delivery GPS is EXIF metadata and can be absent or altered; the verifier does
+  not independently prove that coordinates are genuine.
+- This system does not validate GST registration, licenses, tax IDs, ownership,
+  or other official business records.

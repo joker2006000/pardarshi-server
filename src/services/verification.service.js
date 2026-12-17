@@ -2,104 +2,243 @@ const db = require('../config/db');
 const documentProcessor = require('../utils/documentProcessor');
 const aiService = require('./ai.service');
 
-exports.runDocumentVerification = async ({ 
-    expenseId, organizationId, projectId, primaryFile, 
-    claimedAmount, title, description, createdBy 
+const normalizeAddressPart = (value) => String(value || '')
+    .normalize('NFKC')
+    .toLowerCase()
+    .replace(/[\s,./#()\-]+/g, ' ')
+    .trim();
+
+const findCitedAddressMatch = (aiResult) => {
+    const placeName = normalizeAddressPart(aiResult.matched_place_name);
+    const vendorName = normalizeAddressPart(aiResult.vendor_name);
+    const addressParts = [
+        aiResult.vendor_street,
+        aiResult.vendor_city,
+        aiResult.vendor_district,
+        aiResult.vendor_state,
+        aiResult.vendor_pincode
+    ].map(normalizeAddressPart).filter(Boolean);
+
+    if (!placeName || !vendorName || addressParts.length === 0) return null;
+
+    return (aiResult.google_maps_sources || []).find(source => {
+        const sourceName = normalizeAddressPart(source.name);
+        const sourceAddress = normalizeAddressPart(source.address);
+        const vendorNameMatchesPlace =
+            sourceName.includes(vendorName) || vendorName.includes(sourceName);
+        return sourceName === placeName &&
+            vendorNameMatchesPlace &&
+            Boolean(source.url || source.place_id) &&
+            Boolean(sourceAddress) &&
+            addressParts.every(part => sourceAddress.includes(part));
+    }) || null;
+};
+
+exports.runDocumentVerification = async ({
+    expenseId, organizationId, projectId, primaryFile,
+    claimedAmount, title, description, createdBy
 }) => {
-    const asyncDb = await db.getConnection();
+    let asyncDb;
+    const log = (step, details = {}) => {
+        console.info(`[Receipt Verification][expense ${expenseId}] ${step}`, details);
+    };
+
     try {
-        // 1. Extract file metadata, hashes, and EXIF GPS/Forgery data
+        log('Started', {
+            organizationId,
+            projectId,
+            fileUrl: primaryFile.location,
+            createdBy
+        });
+        log('Acquiring database connection');
+        asyncDb = await db.getConnection();
+        log('Database connection acquired');
+
+        log('Processing invoice file metadata');
         const docData = await documentProcessor.processDocument(primaryFile.key);
-        
-        // 2. Duplicate Receipt Check
-        const [dupCheck] = await asyncDb.query(`SELECT document_id FROM expense_documents WHERE file_hash = ?`, [docData.fileHash]);
+        log('Invoice file metadata extracted', {
+            fileHash: docData.fileHash,
+            latitude: docData.latitude,
+            longitude: docData.longitude,
+            software: docData.software,
+            isForged: docData.isForged
+        });
+
+        log('Checking for duplicate receipt');
+        const [dupCheck] = await asyncDb.query(
+            `SELECT document_id FROM expense_documents WHERE file_hash = ?`,
+            [docData.fileHash]
+        );
         if (dupCheck.length > 0) {
+            log('Duplicate receipt detected; skipping remaining checks', {
+                existingDocumentId: dupCheck[0].document_id
+            });
             await asyncDb.query(
-                `INSERT INTO anomaly_detections (organization_id, project_id, expense_id, proof_url, anomaly_text, verification_status, alert_message_status) 
-                 VALUES (?, ?, ?, ?, 'DUPLICATE_RECEIPT', 'pending', 'pending')`, 
+                `INSERT INTO anomaly_detections (organization_id, project_id, expense_id, proof_url, anomaly_text, verification_status, alert_message_status)
+                 VALUES (?, ?, ?, ?, 'DUPLICATE_RECEIPT', 'pending', 'pending')`,
                 [organizationId, projectId, expenseId, primaryFile.location]
             );
-            return; // Stop processing if it's an exact duplicate file
+            log('Duplicate receipt anomaly saved');
+            return;
         }
+        log('No duplicate receipt found');
 
-        // 3. Update the document record with the extracted hash and GPS coordinates
+        log('Saving invoice hash and EXIF coordinates');
         await asyncDb.query(
-            `UPDATE expense_documents SET file_hash = ?, delivery_latitude = ?, delivery_longitude = ? WHERE file_url = ?`, 
+            `UPDATE expense_documents SET file_hash = ?, delivery_latitude = ?, delivery_longitude = ? WHERE file_url = ?`,
             [docData.fileHash, docData.latitude, docData.longitude, primaryFile.location]
         );
+        log('Invoice hash and EXIF coordinates saved');
 
-        // 4. Digital Forgery Check
         if (docData.isForged) {
+            log('Editing software detected; saving forgery anomaly', { software: docData.software });
             await asyncDb.query(
-                `INSERT INTO anomaly_detections (organization_id, project_id, expense_id, proof_url, anomaly_text, verification_status, alert_message_status) 
-                 VALUES (?, ?, ?, ?, 'FORGERY_DETECTED', 'pending', 'pending')`, 
+                `INSERT INTO anomaly_detections (
+                    organization_id, project_id, expense_id, proof_url, anomaly_text,
+                    verification_status, alert_message_status
+                 ) VALUES (?, ?, ?, ?, 'FORGERY_DETECTED', 'pending', 'pending')`,
                 [organizationId, projectId, expenseId, primaryFile.location]
             );
+        } else {
+            log('No known editing software detected');
         }
 
-        // 5. Run the Gemini AI Audit
-        const aiResult = await aiService.analyzeReceipt(docData.buffer, primaryFile.mimetype, title, description);
-        
+        log('Starting invoice OCR and Google Maps vendor lookup');
+        const aiResult = await aiService.analyzeReceipt(
+            docData.buffer,
+            primaryFile.mimetype,
+            title,
+            description
+        );
+        log('Invoice OCR and Maps lookup completed', {
+            vendorName: aiResult.vendor_name,
+            vendorAddress: aiResult.matched_place_address,
+            mapsVendorFoundByAi: aiResult.maps_vendor_found,
+            mapsAddressMatchByAi: aiResult.maps_address_match,
+            mapsSourceCount: (aiResult.google_maps_sources || []).length
+        });
+
+        const citedAddressMatch = findCitedAddressMatch(aiResult);
+        const mapEvidenceVerified = Boolean(citedAddressMatch);
+        const verifiedMapsVendorFound = aiResult.maps_vendor_found === true && mapEvidenceVerified;
+        const verifiedMapsAddressMatch =
+            aiResult.maps_address_match === true && mapEvidenceVerified;
+        log('Validated Maps citation against extracted invoice address', {
+            sourceEvidenceVerified: mapEvidenceVerified,
+            citedPlaceName: citedAddressMatch ? citedAddressMatch.name : null,
+            citedPlaceAddress: citedAddressMatch ? citedAddressMatch.address : null,
+            mapsVendorFound: verifiedMapsVendorFound,
+            mapsAddressMatch: verifiedMapsAddressMatch
+        });
+
         const parsedClaimedAmount = parseFloat(claimedAmount);
         const extractedAmount = parseFloat(aiResult.total_amount || 0);
-
-        // Store the COMPLETE AI JSON output into a variable for the database
-        const fullProofDetails = JSON.stringify(aiResult);
+        const proofResult = {
+            ...aiResult,
+            maps_ai_vendor_found: aiResult.maps_vendor_found === true,
+            maps_ai_address_match: aiResult.maps_address_match === true,
+            maps_vendor_found: verifiedMapsVendorFound,
+            maps_address_match: verifiedMapsAddressMatch,
+            maps_evidence_verified: mapEvidenceVerified,
+            maps_evidence_match: citedAddressMatch ? {
+                name: citedAddressMatch.name,
+                address: citedAddressMatch.address,
+                url: citedAddressMatch.url,
+                place_id: citedAddressMatch.place_id
+            } : null,
+            receipt_metadata: {
+                file_hash: docData.fileHash,
+                latitude: docData.latitude,
+                longitude: docData.longitude,
+                software: docData.software
+            }
+        };
+        const fullProofDetails = JSON.stringify(proofResult);
         let hasAnomaly = false;
 
-        // 6. INDEPENDENT ANOMALY CHECKS (Catches multiple errors simultaneously)
-        
+        log('Checking claimed amount against OCR amount', {
+            claimedAmount: parsedClaimedAmount,
+            extractedAmount
+        });
         if (Math.abs(parsedClaimedAmount - extractedAmount) > 1.0) {
-             hasAnomaly = true;
-             await asyncDb.query(
-                 `INSERT INTO anomaly_detections (organization_id, project_id, expense_id, proof_url, anomaly_text, proof_details, verification_status, alert_message_status) 
-                  VALUES (?, ?, ?, ?, 'PRICE_MISMATCH', ?, 'pending', 'pending')`, 
-                 [organizationId, projectId, expenseId, primaryFile.location, fullProofDetails]
-             );
+            hasAnomaly = true;
+            await asyncDb.query(
+                `INSERT INTO anomaly_detections (organization_id, project_id, expense_id, proof_url, anomaly_text, proof_details, verification_status, alert_message_status)
+                 VALUES (?, ?, ?, ?, 'PRICE_MISMATCH', ?, 'pending', 'pending')`,
+                [organizationId, projectId, expenseId, primaryFile.location, fullProofDetails]
+            );
+            log('Price mismatch anomaly saved');
+        } else {
+            log('Claimed amount matches OCR amount within tolerance');
         }
 
+        log('Checking expense context against receipt items', {
+            contextMatch: aiResult.context_match
+        });
         if (aiResult.context_match === false) {
-             hasAnomaly = true;
-             await asyncDb.query(
-                 `INSERT INTO anomaly_detections (organization_id, project_id, expense_id, proof_url, anomaly_text, proof_details, verification_status, alert_message_status) 
-                  VALUES (?, ?, ?, ?, 'CONTEXT_MISMATCH', ?, 'pending', 'pending')`, 
-                 [organizationId, projectId, expenseId, primaryFile.location, fullProofDetails]
-             );
-        }
-
-        if (aiResult.maps_vendor_found === false) {
             hasAnomaly = true;
             await asyncDb.query(
-                `INSERT INTO anomaly_detections (organization_id, project_id, expense_id, proof_url, anomaly_text, proof_details, verification_status, alert_message_status) 
-                 VALUES (?, ?, ?, ?, 'FAKE_VENDOR_DETECTED', ?, 'pending', 'pending')`, 
+                `INSERT INTO anomaly_detections (organization_id, project_id, expense_id, proof_url, anomaly_text, proof_details, verification_status, alert_message_status)
+                 VALUES (?, ?, ?, ?, 'CONTEXT_MISMATCH', ?, 'pending', 'pending')`,
                 [organizationId, projectId, expenseId, primaryFile.location, fullProofDetails]
+            );
+            log('Context mismatch anomaly saved');
+        }
+
+        log('Checking cited vendor match', { mapsVendorFound: verifiedMapsVendorFound });
+        if (verifiedMapsVendorFound === false) {
+            hasAnomaly = true;
+            await asyncDb.query(
+                `INSERT INTO anomaly_detections (organization_id, project_id, expense_id, proof_url, anomaly_text, proof_details, verification_status, alert_message_status)
+                 VALUES (?, ?, ?, ?, 'FAKE_VENDOR_DETECTED', ?, 'pending', 'pending')`,
+                [organizationId, projectId, expenseId, primaryFile.location, fullProofDetails]
+            );
+            log('Vendor match anomaly saved');
+        }
+
+        log('Checking cited address match', { mapsAddressMatch: verifiedMapsAddressMatch });
+        if (verifiedMapsAddressMatch === false) {
+            hasAnomaly = true;
+            await asyncDb.query(
+                `INSERT INTO anomaly_detections (organization_id, project_id, expense_id, proof_url, anomaly_text, proof_details, verification_status, alert_message_status)
+                 VALUES (?, ?, ?, ?, 'VENDOR_ADDRESS_MISMATCH', ?, 'pending', 'pending')`,
+                [organizationId, projectId, expenseId, primaryFile.location, fullProofDetails]
+            );
+            log('Vendor address mismatch anomaly saved');
+        }
+
+        if (docData.isForged) {
+            log('Attaching OCR and Maps evidence to forgery anomaly');
+            await asyncDb.query(
+                `UPDATE anomaly_detections
+                 SET proof_details = ?
+                 WHERE organization_id = ? AND expense_id = ? AND proof_url = ? AND anomaly_text = 'FORGERY_DETECTED'`,
+                [fullProofDetails, organizationId, expenseId, primaryFile.location]
             );
         }
 
-        if (aiResult.maps_address_match === false) {
-            hasAnomaly = true;
-            await asyncDb.query(
-                `INSERT INTO anomaly_detections (organization_id, project_id, expense_id, proof_url, anomaly_text, proof_details, verification_status, alert_message_status) 
-                 VALUES (?, ?, ?, ?, 'VENDOR_ADDRESS_MISMATCH', ?, 'pending', 'pending')`, 
-                [organizationId, projectId, expenseId, primaryFile.location, fullProofDetails]
-            );
-        }
-
-        // 7. STRICT VERIFICATION RULE
-        // Only approve and store in verified_proofs_data if there are 0 anomalies and 0 forgery
         if (!hasAnomaly && !docData.isForged) {
-             await asyncDb.query(`UPDATE expenses SET status = 'approved' WHERE expense_id = ?`, [expenseId]);
-             
-             await asyncDb.query(
-                 `INSERT INTO verified_proofs_data (organization_id, project_id, expense_id, document_id, information) 
-                  VALUES (?, ?, ?, (SELECT document_id FROM expense_documents WHERE file_url = ? LIMIT 1), ?)`, 
-                 [organizationId, projectId, expenseId, primaryFile.location, fullProofDetails]
-             );
+            log('All automated checks passed; approving expense');
+            await asyncDb.query(
+                `UPDATE expenses SET status = 'approved' WHERE expense_id = ?`,
+                [expenseId]
+            );
+            await asyncDb.query(
+                `INSERT INTO verified_proofs_data (organization_id, project_id, expense_id, document_id, information)
+                 VALUES (?, ?, ?, (SELECT document_id FROM expense_documents WHERE file_url = ? LIMIT 1), ?)`,
+                [organizationId, projectId, expenseId, primaryFile.location, fullProofDetails]
+            );
+            log('Expense approved and invoice OCR/Maps evidence saved');
+        } else {
+            log('Expense remains unapproved; review anomalies', {
+                hasAnomaly,
+                isForged: docData.isForged
+            });
         }
-
     } catch (err) {
-        console.error("Verification Service Error:", err);
+        console.error(`[Receipt Verification][expense ${expenseId}] Verification failed`, err);
     } finally {
-        asyncDb.release();
+        if (asyncDb) asyncDb.release();
+        log('Finished');
     }
 };

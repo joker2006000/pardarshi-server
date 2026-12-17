@@ -35,14 +35,55 @@ exports.runDeliveryVerification = async ({
     description
 }) => {
     let connection;
+    const log = (step, details = {}) => {
+        console.info(`[Delivery Verification][expense ${expenseId}][proof ${deliveryId}] ${step}`, details);
+    };
+
     try {
+        log('Started', {
+            organizationId,
+            projectId,
+            fileUrl: primaryFile.location
+        });
+        log('Processing delivery photo and EXIF metadata');
         const photoData = await documentProcessor.processDocument(primaryFile.key);
         const hasCoordinates =
             Number.isFinite(photoData.latitude) &&
             Number.isFinite(photoData.longitude) &&
             photoData.latitude >= -90 && photoData.latitude <= 90 &&
             photoData.longitude >= -180 && photoData.longitude <= 180;
+        log('Delivery photo metadata extracted', {
+            fileHash: photoData.fileHash,
+            latitude: hasCoordinates ? photoData.latitude : null,
+            longitude: hasCoordinates ? photoData.longitude : null,
+            software: photoData.software,
+            hasCoordinates
+        });
 
+        let mapsLocation = {
+            maps_location_found: false,
+            maps_match_reason: 'Photo GPS coordinates are unavailable.',
+            matched_place_name: '',
+            matched_place_address: '',
+            google_maps_sources: []
+        };
+        if (hasCoordinates) {
+            log('Reverse-geocoding delivery photo GPS coordinates');
+            mapsLocation = await aiService.searchMapLocationByCoordinates({
+                latitude: photoData.latitude,
+                longitude: photoData.longitude
+            });
+            log('Delivery photo Maps lookup completed', {
+                locationFound: mapsLocation.maps_location_found,
+                placeName: mapsLocation.matched_place_name,
+                placeAddress: mapsLocation.matched_place_address,
+                sourceCount: mapsLocation.google_maps_sources.length
+            });
+        } else {
+            log('Skipping Maps lookup because valid photo GPS coordinates are unavailable');
+        }
+
+        log('Confirming delivery proof still exists');
         const [existingProofs] = await db.query(
             `SELECT delivery_id FROM delivery_proofs WHERE delivery_id = ? AND expense_id = ?`,
             [deliveryId, expenseId]
@@ -55,9 +96,16 @@ exports.runDeliveryVerification = async ({
              WHERE delivery_id = ? AND expense_id = ?`,
             [hasCoordinates ? photoData.latitude : null, hasCoordinates ? photoData.longitude : null, deliveryId, expenseId]
         );
+        log('Delivery photo GPS coordinates saved');
 
+        log('Loading related invoice and saved OCR/Maps details');
         const [billRows] = await db.query(
-            `SELECT d.file_url, d.file_type, v.information
+            `SELECT d.file_url, d.file_type, v.information,
+                    (SELECT ad.proof_details
+                     FROM anomaly_detections ad
+                     WHERE ad.proof_url = d.file_url AND ad.proof_details IS NOT NULL
+                     ORDER BY ad.created_at DESC
+                     LIMIT 1) AS anomaly_information
              FROM expense_documents d
              LEFT JOIN verified_proofs_data v ON v.document_id = d.document_id
              WHERE d.expense_id = ?
@@ -69,14 +117,39 @@ exports.runDeliveryVerification = async ({
         let receiptBuffer = null;
         let receiptMimeType = null;
         let receiptLineItems = [];
+        let invoiceMapDetails = null;
         if (billRows.length > 0) {
             const bill = billRows[0];
-            const billData = parseJson(bill.information);
+            const billData = parseJson(bill.information || bill.anomaly_information);
             receiptLineItems = Array.isArray(billData.line_items) ? billData.line_items : [];
+            invoiceMapDetails = {
+                vendor_name: billData.vendor_name || '',
+                vendor_street: billData.vendor_street || '',
+                vendor_city: billData.vendor_city || '',
+                vendor_district: billData.vendor_district || '',
+                vendor_state: billData.vendor_state || '',
+                vendor_pincode: billData.vendor_pincode || '',
+                maps_vendor_found: billData.maps_vendor_found === true,
+                maps_address_match: billData.maps_address_match === true,
+                maps_evidence_verified: billData.maps_evidence_verified === true,
+                maps_match_reason: billData.maps_match_reason || '',
+                maps_evidence_match: billData.maps_evidence_match || null,
+                google_maps_sources: Array.isArray(billData.google_maps_sources)
+                    ? billData.google_maps_sources
+                    : []
+            };
             receiptMimeType = bill.file_type || 'application/octet-stream';
             receiptBuffer = (await documentProcessor.processDocument(getS3Key(bill.file_url))).buffer;
+            log('Related invoice loaded', {
+                fileUrl: bill.file_url,
+                lineItemCount: receiptLineItems.length,
+                mapSourceCount: invoiceMapDetails.google_maps_sources.length
+            });
+        } else {
+            log('No related invoice found for delivery comparison');
         }
 
+        log('Starting delivery photo and invoice comparison');
         const aiResult = await aiService.analyzeDeliveryPhoto({
             deliveryBuffer: photoData.buffer,
             deliveryMimeType: primaryFile.mimetype,
@@ -86,16 +159,23 @@ exports.runDeliveryVerification = async ({
             expectedTitle: title,
             expectedDescription: description
         });
+        log('Delivery photo AI analysis completed', {
+            assessment: aiResult.assessment,
+            itemsMatch: aiResult.items_match,
+            visibleTampering: aiResult.visible_tampering
+        });
 
         const analysis = {
             ...aiResult,
             comparison_available: billRows.length > 0,
             invoice_line_items: receiptLineItems,
+            invoice_map_details: invoiceMapDetails,
             delivery_metadata: {
                 latitude: hasCoordinates ? photoData.latitude : null,
                 longitude: hasCoordinates ? photoData.longitude : null,
                 software: photoData.software,
-                file_hash: photoData.fileHash
+                file_hash: photoData.fileHash,
+                maps_location: mapsLocation
             }
         };
         const proofDetails = JSON.stringify(analysis);
@@ -113,7 +193,16 @@ exports.runDeliveryVerification = async ({
         }
         if (aiResult.visible_tampering) addReason(anomalyTypes, 'DELIVERY_AI_EDITING_SUSPECTED');
 
+        log('Delivery verification checks completed', {
+            anomalyTypes,
+            mapsLocationFound: mapsLocation.maps_location_found,
+            invoiceMapSourceCount: invoiceMapDetails ? invoiceMapDetails.google_maps_sources.length : 0
+        });
         connection = await db.getConnection();
+        log('Saving delivery verification results', {
+            result: anomalyTypes.length > 0 ? 'anomalies' : 'verified',
+            anomalyCount: anomalyTypes.length
+        });
         await connection.beginTransaction();
         const [proofRows] = await connection.query(
             `SELECT delivery_id FROM delivery_proofs WHERE delivery_id = ? AND expense_id = ?`,
@@ -142,10 +231,12 @@ exports.runDeliveryVerification = async ({
             );
         }
         await connection.commit();
+        log('Delivery verification results saved');
     } catch (error) {
         if (connection) await connection.rollback();
-        console.error(`Delivery Verification Error (expense ${expenseId}, proof ${deliveryId}):`, error);
+        console.error(`[Delivery Verification][expense ${expenseId}][proof ${deliveryId}] Verification failed`, error);
     } finally {
         if (connection) connection.release();
+        log('Finished');
     }
 };
