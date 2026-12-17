@@ -18,12 +18,15 @@ const anomalyTranslations = {
     'VENDOR_ADDRESS_MISMATCH': "पावतीवरील दुकानाचा पत्ता आणि गुगल मॅप्स (Google Maps) वरील अधिकृत पत्ता जुळत नाही."
 };
 
-     // UPDATED QUERY: Added MAX(ad.proof_details) to fetch the AI JSON data stored during verification
-     // ... (keep the imports and anomalyTranslations exactly the same)[cite: 3]
+let isProcessingAlerts = false;
 
-cron.schedule('*/5 * * * * *', async () => {
-    const connection = await db.getConnection();
+cron.schedule('*/1 * * * * *', async () => {
+    if (isProcessingAlerts) return;
+    isProcessingAlerts = true;
+
+    let connection;
     try {
+        connection = await db.getConnection();
         const [groupedAnomalies] = await connection.query(`
             SELECT 
                 ad.expense_id, ad.organization_id, ad.project_id, ad.proof_type,
@@ -37,19 +40,19 @@ cron.schedule('*/5 * * * * *', async () => {
             JOIN organizations o ON ad.organization_id = o.organization_id
             LEFT JOIN organization_projects op ON ad.project_id = op.project_id
             JOIN expenses e ON ad.expense_id = e.expense_id
-            WHERE ad.alert_message_status = 'pending' 
-            AND ad.created_at <= NOW() - INTERVAL 15 SECOND
+            WHERE ad.alert_message_status = 'pending'
             GROUP BY ad.expense_id, ad.organization_id, ad.project_id, ad.proof_type, o.name, o.slug, op.name, e.title, e.amount
-        `); //[cite: 3]
+            HAVING MAX(ad.created_at) <= NOW() - INTERVAL 2 SECOND
+        `);
 
         for (const alertGroup of groupedAnomalies) {
             const anomalyTypes = [...new Set((alertGroup.anomaly_texts || '').split(',').filter(Boolean))];
-            const anomalyIds = alertGroup.anomaly_ids.split(','); //[cite: 3]
+            const anomalyIds = alertGroup.anomaly_ids.split(',');
             
             // Format the system-generated hardcoded reasons
             const marathiReasons = anomalyTypes
                 .map((type, index) => `${index + 1}. ${anomalyTranslations[type] || "अज्ञात त्रुटी."}`)
-                .join("\n"); //[cite: 3]
+                .join("\n");
                 
             // Extract the AI's detailed Marathi analysis
           // Extract the AI's detailed Marathi analysis
@@ -68,27 +71,28 @@ cron.schedule('*/5 * * * * *', async () => {
                 }
             }
             
-            const pushTitle = "⚠️ कृपया तपासा"; //[cite: 3]
+            const pushTitle = "⚠️ कृपया तपासा";
             const proofLabel = alertGroup.proof_type === 'delivery_proof' ? 'डिलिव्हरी फोटो' : 'खर्चाच्या बिल/पावती';
             const pushBody = `${alertGroup.organization_name} — प्रकल्प: ${alertGroup.project_name}. खर्च: ${alertGroup.expense_title} (₹${alertGroup.expense_amount}). ${proofLabel} तपासणी:\n${aiDetailedFeedback}${marathiReasons}`;
             
-            const pushUrl = alertGroup.project_id ? `/project?org=${alertGroup.org_slug}` : `/org?org=${alertGroup.org_slug}`; //[cite: 3]
+            const pushUrl = alertGroup.project_id ? `/project?org=${alertGroup.org_slug}` : `/org?org=${alertGroup.org_slug}`;
 
             await connection.query(
                 `INSERT INTO notification_queue (organization_id, guest_token, title, body, url, status, is_alarm)
                  VALUES (?, 'BROADCAST', ?, ?, ?, 'pending', 1)`,
                 [alertGroup.organization_id, pushTitle, pushBody, pushUrl]
-            ); //[cite: 3]
+            );
 
             await connection.query(
                 `UPDATE anomaly_detections SET alert_message_status = 'sent' WHERE anomaly_id IN (?)`, 
                 [anomalyIds]
-            ); //[cite: 3]
+            );
         }
     } catch (error) {
-        console.error("Alert Cron Job Error:", error); //[cite: 3]
+        console.error("Alert Cron Job Error:", error);
     } finally {
-        connection.release(); //[cite: 3]
+        if (connection) connection.release();
+        isProcessingAlerts = false;
     }
 
 });

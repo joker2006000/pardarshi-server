@@ -125,7 +125,7 @@ exports.addOfflineExpense = async (req, res) => {
         // Trigger AI Verification in Background
         if (uploadedPrimaryFile) {
             setImmediate(() => {
-                verificationService.runDocumentVerificatio({
+                verificationService.runDocumentVerification({
                     expenseId, organizationId: organization_id, projectId: validProjectId,
                     primaryFile: uploadedPrimaryFile, claimedAmount: amount, title, description, createdBy: created_by
                 });

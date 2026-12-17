@@ -19,9 +19,20 @@ if (getApps().length === 0) {
     initializeApp({ credential: cert(serviceAccount) });
 }
 
+let isProcessingPushQueue = false;
+
 const processPushQueue = async () => {
+    if (isProcessingPushQueue) return;
+    isProcessingPushQueue = true;
+
     try {
-        const [tasks] = await db.query(`SELECT id, is_alarm, organization_id, guest_token, title, body, url FROM notification_queue WHERE status = 'pending' LIMIT 50`);
+        const [tasks] = await db.query(`
+            SELECT id, is_alarm, organization_id, guest_token, title, body, url
+            FROM notification_queue
+            WHERE status = 'pending'
+            ORDER BY is_alarm DESC, id ASC
+            LIMIT 50
+        `);
         if (tasks.length === 0) return;
 
       for (const task of tasks) {
@@ -79,7 +90,9 @@ const processPushQueue = async () => {
         }
     } catch (error) {
         console.error("Native Push Worker Error:", error);
+    } finally {
+        isProcessingPushQueue = false;
     }
 };
 
-setInterval(processPushQueue, 10000);
+setInterval(processPushQueue, 1000);
