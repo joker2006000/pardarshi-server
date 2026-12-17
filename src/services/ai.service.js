@@ -129,7 +129,7 @@ exports.searchVendorLocation = async ({
 
     try {
         const interaction = await ai.interactions.create({
-            model: 'gemini-3.5-flash-lite',
+            model: 'gemini-2.5-flash-lite',
             input: [{ type: 'text', text: prompt }],
             tools: [{ type: 'google_maps' }],
             response_format: {
