@@ -38,6 +38,13 @@ io.on('connection', (socket) => {
         console.log(`User joined room: ${roomName}`);
     });
 
+    socket.on('join_verification', ({ organizationId, projectId, expenseId, guestToken }) => {
+        if (organizationId) socket.join(`organization_${organizationId}`);
+        if (projectId) socket.join(`project_${projectId}`);
+        if (expenseId) socket.join(`expense_${expenseId}`);
+        if (guestToken) socket.join(`guest_${guestToken}`);
+    });
+
     socket.on('disconnect', () => {
         console.log(`❌ Socket.io client disconnected: ${socket.id}`);
     });

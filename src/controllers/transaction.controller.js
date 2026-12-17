@@ -78,12 +78,142 @@ exports.getTransactions = async (req, res) => {
 };
 
 // ==========================================
+// 1.1 GET VERIFICATION STATUS FOR ALL PROOFS
+// ==========================================
+exports.getVerificationStatus = async (req, res) => {
+    const { expense_id } = req.params;
+
+    try {
+        const [expenseRows] = await db.query(
+            `SELECT expense_id, organization_id, project_id, status
+             FROM expenses
+             WHERE expense_id = ?`,
+            [expense_id]
+        );
+
+        if (expenseRows.length === 0) {
+            return res.status(404).json({ success: false, error: "Expense not found." });
+        }
+
+        const [documentRows] = await db.query(
+            `SELECT document_id, file_url, file_name, file_type
+             FROM expense_documents
+             WHERE expense_id = ?
+             ORDER BY document_id ASC`,
+            [expense_id]
+        );
+
+        const [deliveryRows] = await db.query(
+            `SELECT delivery_id, file_url, file_name, file_type
+             FROM delivery_proofs
+             WHERE expense_id = ?
+             ORDER BY delivery_id ASC`,
+            [expense_id]
+        );
+
+        const [verifiedDocuments] = await db.query(
+            `SELECT document_id
+             FROM verified_proofs_data
+             WHERE expense_id = ?`,
+            [expense_id]
+        );
+
+        const [verifiedDeliveries] = await db.query(
+            `SELECT delivery_id
+             FROM verified_delivery_data
+             WHERE expense_id = ?`,
+            [expense_id]
+        );
+
+        const [anomalies] = await db.query(
+            `SELECT proof_type, proof_url, delivery_id, verification_status
+             FROM anomaly_detections
+             WHERE expense_id = ?`,
+            [expense_id]
+        );
+
+        const verifiedDocumentIds = new Set(
+            verifiedDocuments.map(row => Number(row.document_id)).filter(Boolean)
+        );
+        const verifiedDeliveryIds = new Set(
+            verifiedDeliveries.map(row => Number(row.delivery_id)).filter(Boolean)
+        );
+
+        const documents = documentRows.map(document => {
+            let status = 'pending';
+            const documentAnomalies = anomalies.filter(anomaly =>
+                anomaly.proof_type !== 'delivery_proof' &&
+                anomaly.proof_url === document.file_url &&
+                anomaly.verification_status !== 'verified'
+            );
+
+            if (verifiedDocumentIds.has(Number(document.document_id))) {
+                status = 'completed';
+            } else if (documentAnomalies.length > 0) {
+                status = 'failed';
+            }
+
+            return {
+                id: document.document_id,
+                proofType: 'document',
+                fileName: document.file_name,
+                fileUrl: document.file_url,
+                status
+            };
+        });
+
+        const deliveries = deliveryRows.map(delivery => {
+            let status = 'pending';
+            const deliveryAnomalies = anomalies.filter(anomaly =>
+                anomaly.proof_type === 'delivery_proof' &&
+                Number(anomaly.delivery_id) === Number(delivery.delivery_id) &&
+                anomaly.verification_status !== 'verified'
+            );
+
+            if (verifiedDeliveryIds.has(Number(delivery.delivery_id))) {
+                status = 'completed';
+            } else if (deliveryAnomalies.length > 0) {
+                status = 'failed';
+            }
+
+            return {
+                id: delivery.delivery_id,
+                proofType: 'delivery',
+                fileName: delivery.file_name,
+                fileUrl: delivery.file_url,
+                status
+            };
+        });
+
+        const proofs = [...documents, ...deliveries];
+        const overallStatus = proofs.length === 0
+            ? 'pending'
+            : proofs.some(proof => proof.status === 'failed')
+                ? 'failed'
+                : proofs.every(proof => proof.status === 'completed')
+                    ? 'completed'
+                    : 'pending';
+
+        res.status(200).json({
+            success: true,
+            expenseId: Number(expense_id),
+            overallStatus,
+            proofs
+        });
+    } catch (error) {
+        console.error("Get Verification Status Error:", error);
+        res.status(500).json({ success: false, error: "Failed to fetch verification status." });
+    }
+};
+
+// ==========================================
 // 2. ADD OFFLINE EXPENSE 
 // ==========================================
 exports.addOfflineExpense = async (req, res) => {
     const connection = await db.getConnection();
     try {
-        const { organization_id, project_id, title, description, amount, expense_date, category, created_by } = req.body;
+        const { organization_id, project_id, title, description, amount, expense_date, category, created_by, guest_token } = req.body;
+        const resolvedGuestToken = guest_token || req.headers['x-guest-token'] || null;
         const validProjectId = project_id ? project_id : null;
 
         // Strict Insufficient Funds Check[cite: 10]
@@ -127,7 +257,7 @@ exports.addOfflineExpense = async (req, res) => {
             setImmediate(() => {
                 verificationService.runDocumentVerification({
                     expenseId, organizationId: organization_id, projectId: validProjectId,
-                    primaryFile: uploadedPrimaryFile, claimedAmount: amount, title, description, createdBy: created_by
+                    primaryFile: uploadedPrimaryFile, claimedAmount: amount, title, description, createdBy: created_by, guestToken: resolvedGuestToken, io: req.io
                 });
             });
         }
@@ -311,7 +441,8 @@ exports.editContribution = async (req, res) => {
 // ==========================================
 exports.manageExpenseFile = async (req, res) => {
     const { expense_id } = req.params;
-    const { action, proof_type, file_id } = req.body; 
+    const { action, proof_type, file_id, guest_token } = req.body; 
+    const resolvedGuestToken = guest_token || req.headers['x-guest-token'] || null;
 
     const connection = await db.getConnection();
     try {
@@ -404,7 +535,9 @@ exports.manageExpenseFile = async (req, res) => {
                         projectId: exp.project_id,
                         primaryFile,
                         title: exp.title,
-                        description: exp.description
+                        description: exp.description,
+                        guestToken: resolvedGuestToken,
+                        io: req.io
                     }));
                 });
             } else {
@@ -412,7 +545,7 @@ exports.manageExpenseFile = async (req, res) => {
                 setImmediate(() => {
                     verificationService.runDocumentVerification({
                         expenseId: expense_id, organizationId: exp.organization_id, projectId: exp.project_id,
-                        primaryFile: primaryFile, claimedAmount: exp.amount, title: exp.title, description: exp.description, createdBy: exp.created_by
+                        primaryFile: primaryFile, claimedAmount: exp.amount, title: exp.title, description: exp.description, createdBy: exp.created_by, guestToken: resolvedGuestToken, io: req.io
                     });
                 });
             }

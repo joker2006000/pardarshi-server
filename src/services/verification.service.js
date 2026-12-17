@@ -2,6 +2,57 @@ const db = require('../config/db');
 const documentProcessor = require('../utils/documentProcessor');
 const aiService = require('./ai.service');
 
+const emitVerificationResult = ({
+    io,
+    organizationId,
+    projectId,
+    expenseId,
+    guestToken,
+    status,
+    proofType = 'document',
+    message
+}) => {
+    if (!io) return;
+
+    const payload = {
+        expenseId,
+        organizationId,
+        projectId,
+        proofType,
+        status,
+        message
+    };
+
+    io.to(`expense_${expenseId}`).emit('verification_result', payload);
+    io.to(`organization_${organizationId}`).emit('verification_result', payload);
+    if (projectId) io.to(`project_${projectId}`).emit('verification_result', payload);
+    if (guestToken) io.to(`guest_${guestToken}`).emit('verification_result', payload);
+};
+
+const queueVerificationNotification = async ({
+    organizationId,
+    projectId,
+    expenseId,
+    guestToken,
+    title,
+    body
+}) => {
+    const [[organization]] = await db.query(
+        `SELECT slug FROM organizations WHERE organization_id = ?`,
+        [organizationId]
+    );
+    const pushUrl = projectId
+        ? `/project?org=${organization?.slug || ''}`
+        : `/org?org=${organization?.slug || ''}`;
+
+    await db.query(
+        `INSERT INTO notification_queue
+         (organization_id, guest_token, title, body, url, status)
+         VALUES (?, ?, ?, ?, ?, 'pending')`,
+        [organizationId, guestToken || null, title, body, pushUrl]
+    );
+};
+
 const normalizeAddressPart = (value) => String(value || '')
     .normalize('NFKC')
     .toLowerCase()
@@ -36,7 +87,7 @@ const findCitedAddressMatch = (aiResult) => {
 
 exports.runDocumentVerification = async ({
     expenseId, organizationId, projectId, primaryFile,
-    claimedAmount, title, description, createdBy
+    claimedAmount, title, description, createdBy, guestToken, io
 }) => {
     let asyncDb;
     const log = (step, details = {}) => {
@@ -79,6 +130,17 @@ exports.runDocumentVerification = async ({
                 [organizationId, projectId, expenseId, primaryFile.location]
             );
             log('Duplicate receipt anomaly saved');
+            await queueVerificationNotification({
+                organizationId, projectId, expenseId, guestToken,
+                title: 'Verification Failed',
+                body: 'The document or picture you uploaded did not pass verification.'
+            });
+            emitVerificationResult({
+                io, organizationId, projectId, expenseId, guestToken,
+                status: 'failed',
+                proofType: 'document',
+                message: 'The document or picture you uploaded did not pass verification.'
+            });
             return;
         }
         log('No duplicate receipt found');
@@ -229,14 +291,49 @@ exports.runDocumentVerification = async ({
                 [organizationId, projectId, expenseId, primaryFile.location, fullProofDetails]
             );
             log('Expense approved and invoice OCR/Maps evidence saved');
+            await queueVerificationNotification({
+                organizationId, projectId, expenseId, guestToken,
+                title: 'Verification Complete',
+                body: 'The document or picture you uploaded passed verification.'
+            });
+            emitVerificationResult({
+                io, organizationId, projectId, expenseId, guestToken,
+                status: 'completed',
+                proofType: 'document',
+                message: 'The document or picture you uploaded passed verification.'
+            });
         } else {
             log('Expense remains unapproved; review anomalies', {
                 hasAnomaly,
                 isForged: docData.isForged
             });
+            await queueVerificationNotification({
+                organizationId, projectId, expenseId, guestToken,
+                title: 'Verification Failed',
+                body: 'The document or picture you uploaded did not pass verification.'
+            });
+            emitVerificationResult({
+                io, organizationId, projectId, expenseId, guestToken,
+                status: 'failed',
+                proofType: 'document',
+                message: 'The document or picture you uploaded did not pass verification.'
+            });
         }
     } catch (err) {
         console.error(`[Receipt Verification][expense ${expenseId}] Verification failed`, err);
+        await queueVerificationNotification({
+            organizationId, projectId, expenseId, guestToken,
+            title: 'Verification Failed',
+            body: 'The document or picture could not be verified.'
+        }).catch(notificationError => {
+            console.error(`[Receipt Verification][expense ${expenseId}] Failed to queue notification`, notificationError);
+        });
+        emitVerificationResult({
+            io, organizationId, projectId, expenseId, guestToken,
+            status: 'error',
+            proofType: 'document',
+            message: 'The document or picture could not be verified.'
+        });
     } finally {
         if (asyncDb) asyncDb.release();
         log('Finished');

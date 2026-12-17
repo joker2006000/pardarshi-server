@@ -22,6 +22,9 @@ router.put('/contribution/:contribution_id', upload.array('proofs', 5), transact
 // Expects action, proof_type, and optional file_id in req.body
 router.post('/expense/:expense_id/manage-file', upload.array('documents', 5), transactionController.manageExpenseFile);
 
+// 6.1. Verification status for all uploaded proof documents
+router.get('/expense/:expense_id/verification-status', transactionController.getVerificationStatus);
+
 // 7. Create an announcement
 router.post('/:organization_id/announcements', transactionController.createAnnouncement);
 

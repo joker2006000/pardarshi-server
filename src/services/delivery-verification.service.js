@@ -21,6 +21,57 @@ const parseJson = (value) => {
     }
 };
 
+const emitVerificationResult = ({
+    io,
+    organizationId,
+    projectId,
+    expenseId,
+    deliveryId,
+    guestToken,
+    status,
+    message
+}) => {
+    if (!io) return;
+
+    const payload = {
+        expenseId,
+        deliveryId,
+        organizationId,
+        projectId,
+        proofType: 'delivery',
+        status,
+        message
+    };
+
+    io.to(`expense_${expenseId}`).emit('verification_result', payload);
+    io.to(`organization_${organizationId}`).emit('verification_result', payload);
+    if (projectId) io.to(`project_${projectId}`).emit('verification_result', payload);
+    if (guestToken) io.to(`guest_${guestToken}`).emit('verification_result', payload);
+};
+
+const queueVerificationNotification = async ({
+    organizationId,
+    projectId,
+    guestToken,
+    title,
+    body
+}) => {
+    const [[organization]] = await db.query(
+        `SELECT slug FROM organizations WHERE organization_id = ?`,
+        [organizationId]
+    );
+    const pushUrl = projectId
+        ? `/project?org=${organization?.slug || ''}`
+        : `/org?org=${organization?.slug || ''}`;
+
+    await db.query(
+        `INSERT INTO notification_queue
+         (organization_id, guest_token, title, body, url, status)
+         VALUES (?, ?, ?, ?, ?, 'pending')`,
+        [organizationId, guestToken || null, title, body, pushUrl]
+    );
+};
+
 const addReason = (reasons, code) => {
     if (!reasons.includes(code)) reasons.push(code);
 };
@@ -32,7 +83,9 @@ exports.runDeliveryVerification = async ({
     projectId,
     primaryFile,
     title,
-    description
+    description,
+    guestToken,
+    io
 }) => {
     let connection;
     const log = (step, details = {}) => {
@@ -232,9 +285,49 @@ exports.runDeliveryVerification = async ({
         }
         await connection.commit();
         log('Delivery verification results saved');
+        await queueVerificationNotification({
+            organizationId,
+            projectId,
+            guestToken,
+            title: anomalyTypes.length > 0 ? 'Verification Failed' : 'Verification Complete',
+            body: anomalyTypes.length > 0
+                ? 'The document or picture you uploaded did not pass verification.'
+                : 'The document or picture you uploaded passed verification.'
+        });
+        emitVerificationResult({
+            io,
+            organizationId,
+            projectId,
+            expenseId,
+            deliveryId,
+            guestToken,
+            status: anomalyTypes.length > 0 ? 'failed' : 'completed',
+            message: anomalyTypes.length > 0
+                ? 'The document or picture you uploaded did not pass verification.'
+                : 'The document or picture you uploaded passed verification.'
+        });
     } catch (error) {
         if (connection) await connection.rollback();
         console.error(`[Delivery Verification][expense ${expenseId}][proof ${deliveryId}] Verification failed`, error);
+        await queueVerificationNotification({
+            organizationId,
+            projectId,
+            guestToken,
+            title: 'Verification Failed',
+            body: 'The document or picture could not be verified.'
+        }).catch(notificationError => {
+            console.error(`[Delivery Verification][expense ${expenseId}][proof ${deliveryId}] Failed to queue notification`, notificationError);
+        });
+        emitVerificationResult({
+            io,
+            organizationId,
+            projectId,
+            expenseId,
+            deliveryId,
+            guestToken,
+            status: 'error',
+            message: 'The document or picture could not be verified.'
+        });
     } finally {
         if (connection) connection.release();
         log('Finished');
