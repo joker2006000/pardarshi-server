@@ -204,7 +204,7 @@ Important interpretation:
     with the final summary after OCR/verification.
   - Receipt proof JSON retains the initial marathi_analysis and adds
     final_verification_summary, its word count/status, and anomaly types. The
-    final summary is requested at 100-150 whitespace-delimited Marathi words.
+    final summary is requested at 60-70 whitespace-delimited Marathi words.
   - Receipt anomaly inserts do not set proof_type or document_id explicitly;
     they rely on the database default proof_type='expense_document'.
   - The supplied database structure's expense_documents DDL does not list the
@@ -228,7 +228,7 @@ src/services/ai.service.js - analyzeReceipt(...)
   - Gemini failures are logged and rethrown; the verification service catches
     and logs the error but does not insert a dedicated processing-failed status.
   - After all deterministic and AI checks, the verification service requests a
-    final 100-150-word Marathi summary. It stores that summary and its status in
+    final 60-70-word Marathi summary. It stores that summary and its status in
     both anomaly proof_details and clean verified_proofs_data.information.
 
 3.5 Delivery photo metadata and comparison
@@ -257,7 +257,7 @@ src/services/delivery-verification.service.js - runDeliveryVerification(...)
      non-consistent result; and to DELIVERY_AI_EDITING_SUSPECTED when
      visible_tampering=true. An address mismatch adds
      DELIVERY_LOCATION_ADDRESS_MISMATCH.
-  8. Requests a final 100-150-word Marathi verification summary after the
+  8. Requests a final 60-70-word Marathi verification summary after the
      anomaly checks. The summary and status are included in every anomaly's
      proof_details and in clean verified_delivery_data.ai_analysis.
   9. Writes each applicable reason to anomaly_detections with
@@ -498,7 +498,7 @@ src/services/delivery-verification.service.js
 src/services/ai.service.js
   analyzeReceipt performs OCR/audit and Places vendor lookup; analyzeDeliveryPhoto
   compares delivery images with invoice evidence; generateFinalVerificationSummary
-  creates the validated 100-150-word Marathi summary; generateAiContextPayload
+  creates the validated 60-70-word Marathi summary; generateAiContextPayload
   includes delivery URLs/metadata and linked verified/anomaly data for the live
   assistant. The live assistant receives URL text and stored analysis, not
   delivery image bytes.

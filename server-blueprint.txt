@@ -460,7 +460,7 @@ src/services/ai.service.js
     - Sends receipt image/PDF to Gemini with a structured OCR/audit schema,
       then searches Google Places Text Search and has Gemini compare the
       extracted vendor/address against the first Places result. A final
-      100-150-word Marathi summary is stored with the proof JSON.
+      60-70-word Marathi summary is stored with the proof JSON.
     - Returns OCR details and map match booleans.
   analyzeDeliveryPhoto(...)
     - Sends the delivery image and, when available, the latest invoice image/PDF
@@ -629,7 +629,7 @@ they are not proposed code changes:
 - The alert cron separates receipt and delivery groups by proof_type, but does
   not group by delivery_id. Multiple anomalous photos may share an alert whose
   MAX(proof_details) represents only one AI analysis. Receipt and delivery
-  proof JSON include a final_verification_summary targeting 100-150 Marathi
+  proof JSON include a final_verification_summary targeting 60-70 Marathi
   words, plus its word count/status; alerts prefer that field.
 - The public project transaction endpoint now returns both invoice and delivery
   proof URLs in an expense's proofs array, tagged with proof_type='invoice' or

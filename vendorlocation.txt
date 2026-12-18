@@ -79,7 +79,7 @@ Only a receipt with no anomalies or forgery indicator is automatically approved.
 Its full OCR result, cited Maps evidence, and receipt metadata are saved to
 `verified_proofs_data.information`. The file hash and EXIF GPS coordinates are
 also saved on `expense_documents`. The JSON also includes a final Marathi
-verification summary targeting 100-150 whitespace-delimited words, its word
+verification summary targeting 60-70 whitespace-delimited words, its word
 count/status, and the checks/anomaly types considered. The same final summary
 is included in receipt anomaly `proof_details`; the original `marathi_analysis`
 is retained.
@@ -109,7 +109,7 @@ The delivery analysis saved in `verified_delivery_data.ai_analysis` or
 - `invoice_data`, when a related invoice has saved OCR/map information;
 - `delivery_address_text`, `delivery_address_match`, and
   `delivery_address_match_reason`, assessed by the final AI call;
-- `final_verification_summary`, targeting 100-150 whitespace-delimited Marathi
+- `final_verification_summary`, targeting 60-70 whitespace-delimited Marathi
   words, plus its word count and generation status;
 - `invoice_map_details`, when a related invoice has saved OCR/map information.
 

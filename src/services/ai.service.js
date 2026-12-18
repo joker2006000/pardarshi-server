@@ -649,15 +649,18 @@ exports.generateFinalVerificationSummary = async ({
     try {
         for (let attempt = 0; attempt < 2; attempt += 1) {
             const retryInstruction = attempt > 0
-                ? `Your previous draft had ${countSummaryWords(draft)} words. Rewrite it to contain 100-150 words.`
+                ? `Your previous draft had ${countSummaryWords(draft)} words. Rewrite it to contain 60-70 words.`
                 : '';
             const prompt = `
             Write the final verification summary for this ${proofType} proof in clear,
-            professional Marathi. It must contain 100-150 words, counted by whitespace.
-            Summarize the actual extracted data, checks, result, and each relevant anomaly.
-            Do not invent missing information or claim certainty beyond the supplied
-            evidence. State when information or a lookup was unavailable. Return only the
-            summary in the requested JSON field.
+            friendly, user-facing Marathi. It must contain 50-60 words, not counted by
+            whitespace. Include the important extracted details, address, items or amount
+            when available, the verification result, and relevant discrepancies. Do not
+            omit an important finding, invent missing information, or claim certainty
+            beyond the supplied evidence. State plainly when information or a lookup was
+            unavailable. Do not include internal case codes, raw status/enum labels, or
+            technical terms such as OCR, API, JSON, database, or model; explain findings
+            in everyday language. Return only the summary in the requested JSON field.
 
             Outcome: ${outcome}
             Anomaly types: ${JSON.stringify(anomalyTypes || [])}
@@ -683,7 +686,7 @@ exports.generateFinalVerificationSummary = async ({
             const parsed = JSON.parse(interaction.output_text);
             draft = String(parsed.final_verification_summary || '').trim();
             const wordCount = countSummaryWords(draft);
-            if (wordCount >= 100 && wordCount <= 150) {
+            if (wordCount >= 60 && wordCount <= 70) {
                 return {
                     summary: draft,
                     word_count: wordCount,

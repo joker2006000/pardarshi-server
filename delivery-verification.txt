@@ -47,7 +47,7 @@ For each uploaded photo, the delivery-specific service:
      shared anomaly_detections table or a clean result to verified_delivery_data.
      Clean results keep the AI response, comparison availability, GPS/software
      metadata, extracted text, Places results, bill JSON, and image hash in
-     ai_analysis. After anomaly checks, a final AI summary of 100-150
+     ai_analysis. After anomaly checks, a final AI summary of 60-70
      whitespace-delimited Marathi words is generated and stored as
      final_verification_summary with its word count and generation status. A
      clear address mismatch is recorded as

@@ -78,7 +78,7 @@ LEVEL 4 - AI and evidence comparison
     total, tax, line items, context match, and Marathi analysis.
   - Google Places Text Search is queried using the extracted vendor/address.
     Gemini compares the first Places result against the original OCR fields.
-    After all checks, the final 100-150-word Marathi summary is stored with the
+    After all checks, the final 60-70-word Marathi summary is stored with the
     verification JSON.
 
   Delivery:
@@ -89,7 +89,7 @@ LEVEL 4 - AI and evidence comparison
     expense context, and bill image/JSON/line items when available. It assesses
     item and address consistency. If no invoice is attached, it records
     comparison_available=false and initiates DELIVERY_BILL_UNAVAILABLE.
-  - A final 100-150-word Marathi summary is attached to verified delivery JSON
+  - A final 60-70-word Marathi summary is attached to verified delivery JSON
     and all completed anomaly proof_details. AI cannot prove photo authenticity
     or physical capture location with certainty.
 
@@ -168,7 +168,7 @@ LEVEL 7 - Alert creation
   - It uses proof_details.final_verification_summary when available, falling
     back to marathi_analysis for older records, then adds Marathi reason text,
     organization/project, expense title, and amount.
-  - The final AI summary targets 100-150 whitespace-delimited Marathi words and
+  - The final AI summary targets 60-70 whitespace-delimited Marathi words and
     is stored with its generated/fallback status and word count.
   - It groups by expense and proof_type, not by delivery_id. Multiple delivery
     photos with anomalies for one expense can be grouped into one alert; the
