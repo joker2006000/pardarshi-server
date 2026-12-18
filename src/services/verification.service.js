@@ -214,6 +214,8 @@ exports.runDocumentVerification = async ({
         log('Invoice OCR and Maps lookup completed', {
             vendorName: aiResult.vendor_name,
             vendorAddress: aiResult.matched_place_address,
+            placesApiStatus: aiResult.places_api_status,
+            placesApiError: aiResult.places_api_error,
             mapsVendorFoundByAi: aiResult.maps_vendor_found,
             mapsAddressMatchByAi: aiResult.maps_address_match,
             mapsSourceCount: (aiResult.google_maps_sources || []).length

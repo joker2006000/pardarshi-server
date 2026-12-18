@@ -116,9 +116,11 @@ const searchPlacesText = async (textQuery) => {
 
     const apiKey = process.env.GOOGLE_MAPS_API_KEY;
     if (!apiKey) {
+        const error = 'GOOGLE_MAPS_API_KEY is not configured.';
+        console.error('[Google Places Text Search] API_ERROR', { error });
         return {
             status: 'API_ERROR',
-            error: 'GOOGLE_MAPS_API_KEY is not configured.',
+            error,
             places: []
         };
     }
@@ -138,19 +140,29 @@ const searchPlacesText = async (textQuery) => {
             validateStatus: () => true
         });
     } catch (error) {
+        const errorMessage = error.response
+            ? getApiErrorMessage(error.response.data, error.response.status)
+            : error.message;
+        console.error('[Google Places Text Search] API_ERROR', {
+            status: error.response ? error.response.status : null,
+            error: errorMessage
+        });
         return {
             status: 'API_ERROR',
-            error: error.response
-                ? getApiErrorMessage(error.response.data, error.response.status)
-                : error.message,
+            error: errorMessage,
             places: []
         };
     }
 
     if (response.status < 200 || response.status >= 300 || response.data?.error) {
+        const error = getApiErrorMessage(response.data, response.status);
+        console.error('[Google Places Text Search] API_ERROR', {
+            status: response.status,
+            error
+        });
         return {
             status: 'API_ERROR',
-            error: getApiErrorMessage(response.data, response.status),
+            error,
             places: []
         };
     }

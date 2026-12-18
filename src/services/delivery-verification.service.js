@@ -234,7 +234,9 @@ exports.runDeliveryVerification = async ({
         ]);
         log('Delivery address Places lookups completed', {
             printedAddressStatus: printedAddressPlacesResult.status,
-            gpsAddressStatus: gpsAddressPlacesResult.status
+            printedAddressError: printedAddressPlacesResult.error,
+            gpsAddressStatus: gpsAddressPlacesResult.status,
+            gpsAddressError: gpsAddressPlacesResult.error
         });
 
         log('Starting delivery photo and invoice comparison');
