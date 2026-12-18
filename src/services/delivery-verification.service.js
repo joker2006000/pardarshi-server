@@ -114,6 +114,7 @@ exports.runDeliveryVerification = async ({
         });
 
         let mapsLocation = {
+            status: 'NO_RESULTS',
             maps_location_found: false,
             maps_match_reason: 'Photo GPS coordinates are unavailable.',
             matched_place_name: '',
@@ -127,6 +128,7 @@ exports.runDeliveryVerification = async ({
                 longitude: photoData.longitude
             });
             log('Delivery photo Maps lookup completed', {
+                status: mapsLocation.status,
                 locationFound: mapsLocation.maps_location_found,
                 placeName: mapsLocation.matched_place_name,
                 placeAddress: mapsLocation.matched_place_address,
@@ -170,10 +172,12 @@ exports.runDeliveryVerification = async ({
         let receiptBuffer = null;
         let receiptMimeType = null;
         let receiptLineItems = [];
+        let receiptData = null;
         let invoiceMapDetails = null;
         if (billRows.length > 0) {
             const bill = billRows[0];
             const billData = parseJson(bill.information || bill.anomaly_information);
+            receiptData = billData;
             receiptLineItems = Array.isArray(billData.line_items) ? billData.line_items : [];
             invoiceMapDetails = {
                 vendor_name: billData.vendor_name || '',
@@ -187,6 +191,10 @@ exports.runDeliveryVerification = async ({
                 maps_evidence_verified: billData.maps_evidence_verified === true,
                 maps_match_reason: billData.maps_match_reason || '',
                 maps_evidence_match: billData.maps_evidence_match || null,
+                vendor_search_query: billData.vendor_search_query || '',
+                places_api_status: billData.places_api_status || '',
+                places_api_error: billData.places_api_error || '',
+                places_api_result: billData.places_api_result || null,
                 google_maps_sources: Array.isArray(billData.google_maps_sources)
                     ? billData.google_maps_sources
                     : []
@@ -202,6 +210,33 @@ exports.runDeliveryVerification = async ({
             log('No related invoice found for delivery comparison');
         }
 
+        log('Extracting visible delivery-photo text and address');
+        const photoTextExtraction = await aiService.extractDeliveryPhotoText({
+            deliveryBuffer: photoData.buffer,
+            deliveryMimeType: primaryFile.mimetype
+        });
+        log('Delivery-photo text extraction completed', {
+            addressText: photoTextExtraction.delivery_address_text,
+            printedCoordinates: photoTextExtraction.printed_coordinates,
+            visibleTextLength: (photoTextExtraction.visible_text || '').length
+        });
+
+        log('Verifying printed and GPS-resolved addresses with Places Text Search');
+        const [printedAddressPlacesResult, gpsAddressPlacesResult] = await Promise.all([
+            aiService.searchDeliveryLocationByText({
+                textQuery: photoTextExtraction.delivery_address_text || ''
+            }),
+            aiService.searchDeliveryLocationByText({
+                textQuery: mapsLocation.maps_location_found
+                    ? mapsLocation.matched_place_address
+                    : ''
+            })
+        ]);
+        log('Delivery address Places lookups completed', {
+            printedAddressStatus: printedAddressPlacesResult.status,
+            gpsAddressStatus: gpsAddressPlacesResult.status
+        });
+
         log('Starting delivery photo and invoice comparison');
         const aiResult = await aiService.analyzeDeliveryPhoto({
             deliveryBuffer: photoData.buffer,
@@ -209,18 +244,32 @@ exports.runDeliveryVerification = async ({
             receiptBuffer,
             receiptMimeType,
             receiptLineItems,
+            receiptData,
+            photoTextExtraction,
+            deliveryCoordinates: hasCoordinates ? {
+                latitude: photoData.latitude,
+                longitude: photoData.longitude
+            } : null,
+            mapsLocation,
+            printedAddressPlacesResult,
+            gpsAddressPlacesResult,
             expectedTitle: title,
             expectedDescription: description
         });
         log('Delivery photo AI analysis completed', {
             assessment: aiResult.assessment,
             itemsMatch: aiResult.items_match,
-            visibleTampering: aiResult.visible_tampering
+            visibleTampering: aiResult.visible_tampering,
+            addressText: aiResult.delivery_address_text,
+            addressMatch: aiResult.delivery_address_match
         });
 
         const analysis = {
             ...aiResult,
+            delivery_address_text: photoTextExtraction.delivery_address_text || '',
+            delivery_text_extraction: photoTextExtraction,
             comparison_available: billRows.length > 0,
+            invoice_data: receiptData,
             invoice_line_items: receiptLineItems,
             invoice_map_details: invoiceMapDetails,
             delivery_metadata: {
@@ -228,10 +277,11 @@ exports.runDeliveryVerification = async ({
                 longitude: hasCoordinates ? photoData.longitude : null,
                 software: photoData.software,
                 file_hash: photoData.fileHash,
-                maps_location: mapsLocation
+                maps_location: mapsLocation,
+                printed_address_places_search: printedAddressPlacesResult,
+                gps_address_places_search: gpsAddressPlacesResult
             }
         };
-        const proofDetails = JSON.stringify(analysis);
         const anomalyTypes = [];
 
         if (!hasCoordinates) addReason(anomalyTypes, 'DELIVERY_LOCATION_MISSING');
@@ -245,6 +295,35 @@ exports.runDeliveryVerification = async ({
             addReason(anomalyTypes, 'DELIVERY_AI_REVIEW_REQUIRED');
         }
         if (aiResult.visible_tampering) addReason(anomalyTypes, 'DELIVERY_AI_EDITING_SUSPECTED');
+        if (aiResult.delivery_address_match === 'mismatch') {
+            addReason(anomalyTypes, 'DELIVERY_LOCATION_ADDRESS_MISMATCH');
+        }
+
+        analysis.verification_outcome = anomalyTypes.length > 0 ? 'review_required' : 'verified';
+        analysis.verification_anomaly_types = anomalyTypes;
+        analysis.verification_checks = {
+            gps_coordinates_available: hasCoordinates,
+            bill_available: billRows.length > 0,
+            items_match: aiResult.items_match,
+            assessment: aiResult.assessment,
+            visible_tampering: aiResult.visible_tampering,
+            delivery_address_match: aiResult.delivery_address_match,
+            gps_location_status: mapsLocation.status,
+            printed_address_places_status: printedAddressPlacesResult.status,
+            gps_address_places_status: gpsAddressPlacesResult.status
+        };
+        log('Generating final delivery verification summary');
+        const summaryResult = await aiService.generateFinalVerificationSummary({
+            proofType: 'delivery photo',
+            outcome: analysis.verification_outcome,
+            anomalyTypes,
+            verificationData: analysis,
+            fallbackSummary: aiResult.marathi_analysis
+        });
+        analysis.final_verification_summary = summaryResult.summary;
+        analysis.final_verification_summary_word_count = summaryResult.word_count;
+        analysis.final_verification_summary_status = summaryResult.status;
+        const proofDetails = JSON.stringify(analysis);
 
         log('Delivery verification checks completed', {
             anomalyTypes,

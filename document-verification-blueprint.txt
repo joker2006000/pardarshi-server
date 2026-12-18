@@ -22,7 +22,7 @@ There are two proof categories in the transaction workflow:
    - Intended evidence: bill/receipt for a claimed expense.
    - Stored in: expense_documents.
    - Active analysis: file hash + selected EXIF metadata + Gemini OCR/audit +
-     OpenStreetMap vendor/address lookup.
+     Google Places Text Search vendor/address lookup.
    - Verification service: src/services/verification.service.js.
    - Clean result: expense status becomes approved and a
      verified_proofs_data row is written.
@@ -62,7 +62,7 @@ Client
   -> setImmediate verification callback
   -> verification.service.runDocumentVerificatio (current misspelled call)
   -> documentProcessor.processDocument (S3 download/hash/EXIF)
-  -> ai.service.analyzeReceipt (Gemini OCR + OSM lookup)
+  -> ai.service.analyzeReceipt (Gemini OCR + Places Text Search + AI comparison)
   -> verified_proofs_data OR anomaly_detections
   -> alert.cron creates notification_queue entry for anomalies
   -> push.worker sends FCM message
@@ -195,12 +195,16 @@ Important interpretation:
   - A duplicate anomaly returns before the current file row is updated with its
     hash. A forged document continues to AI analysis but cannot be approved.
   - The AI schema contains anomaly_flags and anomaly_reason. Current verification
-    decision code explicitly checks total_amount, context_match, and the two
-    OSM booleans; it does not loop through anomaly_flags.
+    decision code explicitly checks total_amount, context_match, and the verified
+    Places vendor/address results; it does not loop through anomaly_flags.
   - CALCULATION_ERROR exists in alert translations, but no active receipt
     verification insertion for CALCULATION_ERROR was found.
-  - Duplicate/forgery-only anomaly inserts do not include proof_details, so the
-    alert may have no detailed AI Marathi analysis for those flags.
+  - Duplicate anomalies are created before OCR and receive a duplicate-only
+    final summary; they do not include OCR results. Forgery anomalies are updated
+    with the final summary after OCR/verification.
+  - Receipt proof JSON retains the initial marathi_analysis and adds
+    final_verification_summary, its word count/status, and anomaly types. The
+    final summary is requested at 100-150 whitespace-delimited Marathi words.
   - Receipt anomaly inserts do not set proof_type or document_id explicitly;
     they rely on the database default proof_type='expense_document'.
   - The supplied database structure's expense_documents DDL does not list the
@@ -215,15 +219,17 @@ src/services/ai.service.js - analyzeReceipt(...)
   - Treats application/pdf as a document input; other MIME types as images.
   - Requests structured JSON: vendor/address components, date, total/tax,
     line items, context_match, anomaly descriptions/flags, and Marathi analysis.
-  - Sends extracted vendor name, city, and postcode to OpenStreetMap Nominatim.
-  - maps_vendor_found becomes true when a candidate is returned.
-  - maps_address_match becomes true when returned postcode matches OR returned
-    city contains the expected city.
-  - OSM errors are logged and leave both booleans false. The receipt verifier
-    then treats false booleans as anomalies. This means an external lookup
-    outage can look like a vendor/address failure in the current logic.
+  - Sends the extracted vendor and available address fields to Google Places API
+    (New) Text Search using the server-side GOOGLE_MAPS_API_KEY.
+  - Passes the first Places result and OCR details to Gemini for the vendor and
+    address comparison; no result skips that comparison call.
+  - Places API errors and no-result responses leave the verified match booleans
+    false, which the receipt verifier treats as anomalies.
   - Gemini failures are logged and rethrown; the verification service catches
     and logs the error but does not insert a dedicated processing-failed status.
+  - After all deterministic and AI checks, the verification service requests a
+    final 100-150-word Marathi summary. It stores that summary and its status in
+    both anomaly proof_details and clean verified_proofs_data.information.
 
 3.5 Delivery photo metadata and comparison
 
@@ -231,25 +237,35 @@ src/services/delivery-verification.service.js - runDeliveryVerification(...)
   1. Downloads each delivery image through documentProcessor and calculates a
      SHA-256 hash.
   2. Checks EXIF latitude/longitude for numeric values in valid geographic
-     ranges. The extracted coordinates are written to delivery_proofs; missing
-     or invalid coordinates later create DELIVERY_LOCATION_MISSING.
+     ranges. Valid coordinates are first resolved to a text address with the
+     Gemini Google Maps tool and are written to delivery_proofs; missing or
+     invalid coordinates later create DELIVERY_LOCATION_MISSING.
   3. Checks the Software tag against Photoshop, Canva, Snapseed, Lightroom,
      PicsArt, GIMP, Facetune, Pixlr, and Photopea. A matching tag later creates
      DELIVERY_EDITING_SOFTWARE. It is an indicator, not proof of editing.
   4. Selects the latest invoice file attached to the same expense. If found,
-     downloads it and passes it, any stored OCR line_items, the delivery photo,
-     and expense title/description to ai.service.analyzeDeliveryPhoto.
-  5. If no invoice is attached, still runs AI against the delivery image and
-     expense details; adds DELIVERY_BILL_UNAVAILABLE after AI succeeds.
-  6. Maps the AI output to DELIVERY_PHOTO_MISMATCH when items_match='no' or
+     loads its file and saved OCR/verification JSON.
+  5. Uses Gemini to extract all visible delivery-photo text, the printed
+     address, printed coordinates, and other text. Places Text Search checks
+     the printed address and, when available, the GPS-resolved address.
+  6. The final delivery AI analysis receives the photo, EXIF/GPS result,
+     extracted text, Places results, invoice image and JSON (when available),
+     line items, and expense title/description. If no invoice is attached, it
+     still assesses the photo and adds DELIVERY_BILL_UNAVAILABLE.
+  7. Maps the AI output to DELIVERY_PHOTO_MISMATCH when items_match='no' or
      assessment='mismatch'; to DELIVERY_AI_REVIEW_REQUIRED for an unclear or
      non-consistent result; and to DELIVERY_AI_EDITING_SUSPECTED when
-     visible_tampering=true.
-  7. Writes each applicable reason to anomaly_detections with
+     visible_tampering=true. An address mismatch adds
+     DELIVERY_LOCATION_ADDRESS_MISMATCH.
+  8. Requests a final 100-150-word Marathi verification summary after the
+     anomaly checks. The summary and status are included in every anomaly's
+     proof_details and in clean verified_delivery_data.ai_analysis.
+  9. Writes each applicable reason to anomaly_detections with
      proof_type='delivery_proof', delivery_id, proof_url, and the full structured
      AI result in proof_details. If there are no reasons, stores the result in
-     verified_delivery_data.ai_analysis.
-  8. Does not approve the expense or change its amount or payment status.
+     verified_delivery_data.ai_analysis. Both clean and anomaly JSON includes
+     final_verification_summary, its word count/status, and anomaly types.
+ 10. Does not approve the expense or change its amount or payment status.
 
 Failure and interpretation notes:
   - Delivery anomalies are written only after AI analysis succeeds. If S3,
@@ -305,8 +321,8 @@ src/services/alert.cron.js
     alert and a delivery alert for the same expense are separate groups.
   - Translates known anomaly codes to Marathi and includes organization,
     project, expense title, and amount in the alert body.
-  - If proof_details is present and parses, adds marathi_analysis text before
-    the translated system flags.
+  - If proof_details is present and parses, adds final_verification_summary
+    when available, otherwise marathi_analysis, before the translated flags.
   - Inserts one notification_queue row with guest_token='BROADCAST', title,
     body, and organization/project URL.
   - Updates matching anomaly alert_message_status to 'sent'.
@@ -390,7 +406,8 @@ Current code points:
 
   Receipt path:
     expense_documents -> documentProcessor -> runDocumentVerification ->
-    analyzeReceipt/Gemini OCR + OSM -> verified_proofs_data or receipt anomalies
+    analyzeReceipt/Gemini OCR + Places Text Search -> final AI summary ->
+    verified_proofs_data or receipt anomalies
 
   Delivery path:
     delivery_proofs -> runDeliveryVerification -> documentProcessor metadata +
@@ -471,15 +488,17 @@ src/utils/documentProcessor.js
   Downloads one S3 object, hashes bytes, and extracts EXIF fields.
 
 src/services/verification.service.js
-  Receipt-specific duplicate, forgery, AI/OSM decision rules and database writes.
+  Receipt-specific duplicate, forgery, AI/Places decision rules, final summary,
+  and database writes.
 
 src/services/delivery-verification.service.js
   Delivery GPS/software checks, invoice/photo AI comparison, and
   verified_delivery_data or delivery anomaly writes.
 
 src/services/ai.service.js
-  analyzeReceipt performs OCR/audit and OSM vendor lookup; analyzeDeliveryPhoto
-  compares delivery images with invoice evidence; generateAiContextPayload
+  analyzeReceipt performs OCR/audit and Places vendor lookup; analyzeDeliveryPhoto
+  compares delivery images with invoice evidence; generateFinalVerificationSummary
+  creates the validated 100-150-word Marathi summary; generateAiContextPayload
   includes delivery URLs/metadata and linked verified/anomaly data for the live
   assistant. The live assistant receives URL text and stored analysis, not
   delivery image bytes.

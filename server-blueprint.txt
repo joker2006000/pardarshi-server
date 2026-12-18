@@ -43,7 +43,7 @@ Live report chat:
 
 Invoice/receipt verification:
   expense + invoice upload -> expense_documents -> receipt verifier -> S3
-  download/hash/EXIF -> Gemini OCR and OpenStreetMap vendor lookup ->
+  download/hash/EXIF -> Gemini OCR, Places vendor lookup, and final summary ->
   verified_proofs_data or expense_document anomaly records
 
 Delivery-photo verification:
@@ -458,7 +458,9 @@ src/services/ai.service.js
       absent/invalid JSON.
   analyzeReceipt(imageBuffer, mimeType, expectedTitle, expectedDescription)
     - Sends receipt image/PDF to Gemini with a structured OCR/audit schema,
-      then searches OpenStreetMap Nominatim for vendor/address consistency.
+      then searches Google Places Text Search and has Gemini compare the
+      extracted vendor/address against the first Places result. A final
+      100-150-word Marathi summary is stored with the proof JSON.
     - Returns OCR details and map match booleans.
   analyzeDeliveryPhoto(...)
     - Sends the delivery image and, when available, the latest invoice image/PDF
@@ -478,7 +480,8 @@ src/services/alert.cron.js
     BROADCAST notification_queue row, and marks detections sent.
   - It groups delivery anomalies by expense/proof_type, not delivery_id; one
     alert may cover multiple anomalous photos, with MAX(proof_details) selecting
-    one detailed AI result.
+    one detailed AI result. The alert uses final_verification_summary when
+    present, then falls back to marathi_analysis for older proof JSON.
 
 src/services/push.worker.js
   - Initializes Firebase Admin once. On hosted Render path it attempts
@@ -568,7 +571,7 @@ Other:
   OTP_API_KEY, WHATSAPP_SERVER_URL
 
 External services in use:
-  MySQL, AWS S3, Cashfree, Gemini API, OpenStreetMap Nominatim, otp.dev,
+  MySQL, AWS S3, Cashfree, Gemini API, Google Places API, otp.dev,
   Firebase Cloud Messaging, and optionally a WhatsApp HTTP service.
 
 package.json also includes Helmet, whatsapp-web.js, QR libraries, Socket.IO,
@@ -612,7 +615,9 @@ they are not proposed code changes:
 - Delivery anomalies are written only after AI analysis succeeds. If file
   processing or AI fails, the delivery service logs the error but has no
   dedicated failed/retry record. Receipt duplicate and software-tag anomalies
-  can be inserted before Gemini completes.
+  can be inserted before OCR completes. Duplicate rows now include a
+  duplicate-only final summary; forgery rows receive the completed summary
+  after OCR and verification checks.
 - The delivery verifier checks EXIF GPS presence/range and a known image-editor
   Software-tag list; it does not perform project geofencing or duplicate-image
   detection. Such metadata/AI checks cannot prove photo authenticity.
@@ -623,7 +628,9 @@ they are not proposed code changes:
   in the supplied expense_documents DDL; check the deployed schema.
 - The alert cron separates receipt and delivery groups by proof_type, but does
   not group by delivery_id. Multiple anomalous photos may share an alert whose
-  MAX(proof_details) represents only one AI analysis.
+  MAX(proof_details) represents only one AI analysis. Receipt and delivery
+  proof JSON include a final_verification_summary targeting 100-150 Marathi
+  words, plus its word count/status; alerts prefer that field.
 - The public project transaction endpoint now returns both invoice and delivery
   proof URLs in an expense's proofs array, tagged with proof_type='invoice' or
   proof_type='delivery'. The public organization endpoint does not include

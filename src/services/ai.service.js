@@ -1,9 +1,19 @@
 const { GoogleGenAI } = require("@google/genai");
+const axios = require('axios');
 const db = require('../config/db');
 
 const ai = new GoogleGenAI({
     httpOptions: { apiVersion: "v1beta" }
 });
+const placesSearchUrl = 'https://places.googleapis.com/v1/places:searchText';
+const placesFieldMask = [
+    'places.displayName',
+    'places.formattedAddress',
+    'places.businessStatus',
+    'places.types',
+    'places.userRatingCount',
+    'places.googleMapsUri'
+].join(',');
 
 /**
  * Safely parses MySQL JSON columns (handles both auto-parsed objects and raw strings)
@@ -58,7 +68,116 @@ const extractGoogleMapsSources = (interaction) => {
     );
 };
 
-// Search for a cited Google Maps place using the OCR-extracted receipt address.
+const cleanSearchPart = (value) => String(value || '')
+    .split(/\r?\n/)
+    .map(line => line
+        .split(/[;|]/)[0]
+        .replace(/(?:^|,\s*)(?:c\/?o|care of|s\/?o|d\/?o|w\/?o)\b.*$/i, '')
+        .trim()
+    )
+    .filter(Boolean)
+    .join(' ')
+    .replace(/\b(?:pin|pincode|postal code)\s*[:\-]?\s*\d{4,10}\b/gi, ' ')
+    .replace(/\b\d{6}\b/g, ' ')
+    .replace(/\s+/g, ' ')
+    .replace(/^[,;\s]+|[,;\s]+$/g, '')
+    .trim();
+
+const cleanDeliverySearchPart = (value) => String(value || '')
+    .split(/\r?\n/)
+    .map(line => line
+        .split(/[;|]/)[0]
+        .replace(/(?:^|,\s*)(?:c\/?o|care of|s\/?o|d\/?o|w\/?o)\b.*$/i, '')
+        .trim()
+    )
+    .filter(Boolean)
+    .join(' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+
+const getApiErrorMessage = (data, status) =>
+    data && data.error && data.error.message
+        ? data.error.message
+        : `Google Maps API request failed with HTTP status ${status}.`;
+
+const normalizePlaceResult = (place) => ({
+    displayName: place.displayName?.text || '',
+    formattedAddress: place.formattedAddress || '',
+    businessStatus: place.businessStatus || '',
+    types: Array.isArray(place.types) ? place.types : [],
+    userRatingCount: Number.isFinite(place.userRatingCount) ? place.userRatingCount : null,
+    googleMapsUri: place.googleMapsUri || ''
+});
+
+const searchPlacesText = async (textQuery) => {
+    if (!textQuery) {
+        return { status: 'NO_RESULTS', error: 'Search text is unavailable.', places: [] };
+    }
+
+    const apiKey = process.env.GOOGLE_MAPS_API_KEY;
+    if (!apiKey) {
+        return {
+            status: 'API_ERROR',
+            error: 'GOOGLE_MAPS_API_KEY is not configured.',
+            places: []
+        };
+    }
+
+    let response;
+    try {
+        response = await axios.post(placesSearchUrl, {
+            textQuery,
+            pageSize: 3,
+            includePureServiceAreaBusinesses: false
+        }, {
+            headers: {
+                'Content-Type': 'application/json',
+                'X-Goog-Api-Key': apiKey,
+                'X-Goog-FieldMask': placesFieldMask
+            },
+            validateStatus: () => true
+        });
+    } catch (error) {
+        return {
+            status: 'API_ERROR',
+            error: error.response
+                ? getApiErrorMessage(error.response.data, error.response.status)
+                : error.message,
+            places: []
+        };
+    }
+
+    if (response.status < 200 || response.status >= 300 || response.data?.error) {
+        return {
+            status: 'API_ERROR',
+            error: getApiErrorMessage(response.data, response.status),
+            places: []
+        };
+    }
+
+    const places = Array.isArray(response.data?.places)
+        ? response.data.places
+            .filter(place => place && typeof place === 'object')
+            .map(normalizePlaceResult)
+        : [];
+    return places.length > 0
+        ? { status: 'OK', error: '', places }
+        : { status: 'NO_RESULTS', error: 'Google Places returned no matching businesses.', places: [] };
+};
+
+const emptyVendorLocationResult = (status, reason, query = '') => ({
+    status,
+    vendor_search_query: query,
+    places_api_result: null,
+    maps_vendor_found: false,
+    maps_address_match: false,
+    maps_match_reason: reason,
+    matched_place_name: '',
+    matched_place_address: '',
+    google_maps_sources: []
+});
+
+// Search Google Places with the OCR-extracted vendor name and location.
 exports.searchVendorLocation = async ({
     vendorName,
     vendorStreet,
@@ -67,98 +186,105 @@ exports.searchVendorLocation = async ({
     vendorState,
     vendorPincode
 }) => {
-    const cleanVendorName = String(vendorName || '').trim();
-
+    const cleanVendorName = cleanSearchPart(vendorName);
     if (!cleanVendorName || cleanVendorName.toLowerCase() === 'unknown') {
-        return {
-            maps_vendor_found: false,
-            maps_address_match: false,
-            maps_match_reason: 'Vendor name is missing or unknown.',
-            matched_place_name: '',
-            matched_place_address: '',
-            google_maps_sources: []
-        };
+        return emptyVendorLocationResult('NO_RESULTS', 'Vendor name is missing or unknown.');
     }
 
-    const expectedAddress = [
-        cleanVendorName,
+    const locationParts = [
         vendorStreet,
         vendorCity,
         vendorDistrict,
-        vendorState,
-        vendorPincode
-    ].filter(part => part && String(part).trim()).join(', ');
+        vendorState
+    ].map(cleanSearchPart).filter(Boolean);
+    const distinctParts = locationParts.filter((part, index, parts) =>
+        parts.findIndex(item => item.toLowerCase() === part.toLowerCase()) === index
+    );
+    const textQuery = [cleanVendorName, ...distinctParts].join(', ');
+    const placesSearch = await searchPlacesText(textQuery);
+    if (placesSearch.status !== 'OK') {
+        return emptyVendorLocationResult(placesSearch.status, placesSearch.error, textQuery);
+    }
 
-    const prompt = `
-    Search Google Maps for this exact vendor or business and compare it with the printed receipt address.
-
-    Vendor name: "${cleanVendorName}"
-    Printed address: "${expectedAddress}"
-    Street: "${vendorStreet || ''}"
-    City/Town/Taluka: "${vendorCity || ''}"
-    District: "${vendorDistrict || ''}"
-    State: "${vendorState || ''}"
-    Pincode: "${vendorPincode || ''}"
-
-    Rules:
-    - Set maps_vendor_found true only when Google Maps contains a credible match for the printed vendor name.
-    - Set maps_address_match true only when the matching Google Maps place address reasonably matches the complete printed address.
-    - Compare street/building, city/town/taluka, district, state, and pincode.
-    - Do not infer success if only the vendor name or only the pincode matches.
-    - If information is missing or no credible Google Maps place is found, set maps_vendor_found false and maps_address_match false.
-    - Keep match_reason short and factual.
-    `;
-
+    const placeResult = placesSearch.places[0];
+    const source = {
+        name: placeResult.displayName,
+        address: placeResult.formattedAddress,
+        url: placeResult.googleMapsUri,
+        place_id: ''
+    };
+    const expectedAddress = {
+        street: cleanSearchPart(vendorStreet),
+        city: cleanSearchPart(vendorCity),
+        district: cleanSearchPart(vendorDistrict),
+        state: cleanSearchPart(vendorState),
+        pincode: cleanSearchPart(vendorPincode)
+    };
     const vendorSearchSchema = {
         type: 'object',
         properties: {
             maps_vendor_found: { type: 'boolean' },
             maps_address_match: { type: 'boolean' },
-            maps_match_reason: { type: 'string' },
-            matched_place_name: { type: 'string' },
-            matched_place_address: { type: 'string' }
+            maps_match_reason: { type: 'string' }
         },
-        required: [
-            'maps_vendor_found',
-            'maps_address_match',
-            'maps_match_reason',
-            'matched_place_name',
-            'matched_place_address'
-        ]
+        required: ['maps_vendor_found', 'maps_address_match', 'maps_match_reason']
     };
+    const prompt = `
+    You are verifying whether the vendor printed on a receipt is a real business at the
+    address printed on that receipt. The Google Places result below is the only external
+    business evidence; do not search for or invent other places.
+
+    OCR-extracted receipt details:
+    ${JSON.stringify({
+        vendor_name: cleanVendorName,
+        address: expectedAddress
+    })}
+
+    First Google Places result:
+    ${JSON.stringify(placeResult)}
+
+    Set maps_vendor_found true only if the result is a credible match for the extracted
+    vendor name. Set maps_address_match true only if the Google address reasonably
+    matches the available extracted address details. Missing OCR fields are not errors:
+    compare only details that are present, never invent missing information, and do not
+    treat a name-only match as an address match. Consider businessStatus and types as
+    supporting context, not proof by themselves. Briefly explain the comparison.
+    `;
 
     try {
         const interaction = await ai.interactions.create({
-            model: 'gemini-2.5-flash-lite',
+            model: 'gemini-3.5-flash-lite',
             input: [{ type: 'text', text: prompt }],
-            tools: [{ type: 'google_maps' }],
             response_format: {
                 type: 'text',
                 mime_type: 'application/json',
                 schema: vendorSearchSchema
             }
         });
-
         const parsed = safeJsonParse(interaction.output_text);
-        const uniqueSources = extractGoogleMapsSources(interaction);
-
         return {
+            status: 'OK',
+            vendor_search_query: textQuery,
+            places_api_result: placeResult,
             maps_vendor_found: parsed.maps_vendor_found === true,
             maps_address_match: parsed.maps_address_match === true,
             maps_match_reason: parsed.maps_match_reason || '',
-            matched_place_name: parsed.matched_place_name || '',
-            matched_place_address: parsed.matched_place_address || '',
-            google_maps_sources: uniqueSources
+            matched_place_name: placeResult.displayName,
+            matched_place_address: placeResult.formattedAddress,
+            google_maps_sources: [source]
         };
     } catch (error) {
-        console.warn('Google Maps AI vendor search warning:', error.message);
+        console.warn('Google Places vendor assessment warning:', error.message);
         return {
+            status: 'AI_ERROR',
+            vendor_search_query: textQuery,
+            places_api_result: placeResult,
             maps_vendor_found: false,
             maps_address_match: false,
-            maps_match_reason: 'Google Maps vendor search could not be completed.',
-            matched_place_name: '',
-            matched_place_address: '',
-            google_maps_sources: []
+            maps_match_reason: 'Google Places result could not be assessed by AI.',
+            matched_place_name: placeResult.displayName,
+            matched_place_address: placeResult.formattedAddress,
+            google_maps_sources: [source]
         };
     }
 };
@@ -171,6 +297,7 @@ exports.searchMapLocationByCoordinates = async ({ latitude, longitude }) => {
         longitude < -180 || longitude > 180
     ) {
         return {
+            status: 'NO_RESULTS',
             maps_location_found: false,
             maps_match_reason: 'Valid photo coordinates are unavailable.',
             matched_place_name: '',
@@ -220,6 +347,7 @@ exports.searchMapLocationByCoordinates = async ({ latitude, longitude }) => {
         const hasCitedPlace = sources.some(source => source.name && (source.url || source.place_id));
 
         return {
+            status: 'OK',
             maps_location_found: parsed.maps_location_found === true && hasCitedPlace,
             maps_match_reason: parsed.maps_match_reason || '',
             matched_place_name: parsed.matched_place_name || '',
@@ -229,12 +357,83 @@ exports.searchMapLocationByCoordinates = async ({ latitude, longitude }) => {
     } catch (error) {
         console.warn('Google Maps AI photo-location search warning:', error.message);
         return {
+            status: 'AI_ERROR',
             maps_location_found: false,
             maps_match_reason: 'Google Maps photo-location search could not be completed.',
             matched_place_name: '',
             matched_place_address: '',
             google_maps_sources: []
         };
+    }
+};
+
+exports.searchDeliveryLocationByText = async ({ textQuery }) => {
+    const cleanQuery = cleanDeliverySearchPart(textQuery);
+    const searchResult = await searchPlacesText(cleanQuery);
+    const place = searchResult.places[0] || null;
+    return {
+        status: searchResult.status,
+        query: cleanQuery,
+        error: searchResult.error,
+        places_api_result: place,
+        google_maps_sources: place ? [{
+            name: place.displayName,
+            address: place.formattedAddress,
+            url: place.googleMapsUri,
+            place_id: ''
+        }] : []
+    };
+};
+
+exports.extractDeliveryPhotoText = async ({ deliveryBuffer, deliveryMimeType }) => {
+    const prompt = `
+    Read all legible text visible in this delivery photograph. Transcribe it faithfully
+    into visible_text, preserving useful line breaks. Also identify the visible delivery
+    address, any coordinates printed in the image, and other visible text separately.
+    Do not infer an address or coordinates that are not visible. Use an empty string
+    when a category is absent.
+    `;
+    const extractionSchema = {
+        type: 'object',
+        properties: {
+            visible_text: { type: 'string' },
+            delivery_address_text: { type: 'string' },
+            printed_coordinates: { type: 'string' },
+            other_visible_text: { type: 'string' }
+        },
+        required: [
+            'visible_text',
+            'delivery_address_text',
+            'printed_coordinates',
+            'other_visible_text'
+        ]
+    };
+    const mediaType = deliveryMimeType === 'application/pdf' ? 'document' : 'image';
+
+    try {
+        const interaction = await ai.interactions.create({
+            model: 'gemini-3.5-flash-lite',
+            input: [
+                { type: 'text', text: prompt },
+                {
+                    type: mediaType,
+                    data: deliveryBuffer.toString('base64'),
+                    mime_type: deliveryMimeType
+                }
+            ],
+            response_format: {
+                type: 'text',
+                mime_type: 'application/json',
+                schema: extractionSchema
+            }
+        });
+        return {
+            status: 'OK',
+            ...JSON.parse(interaction.output_text)
+        };
+    } catch (error) {
+        console.error('Delivery photo text extraction error:', error);
+        throw new Error('Delivery photo text extraction failed');
     }
 };
 
@@ -299,6 +498,10 @@ exports.analyzeReceipt = async (imageBuffer, mimeType, expectedTitle, expectedDe
 
         return {
             ...aiResult,
+            vendor_search_query: vendorLocation.vendor_search_query,
+            places_api_status: vendorLocation.status,
+            places_api_error: vendorLocation.status === 'API_ERROR' ? vendorLocation.maps_match_reason : '',
+            places_api_result: vendorLocation.places_api_result,
             maps_vendor_found: vendorLocation.maps_vendor_found,
             maps_address_match: vendorLocation.maps_address_match,
             maps_match_reason: vendorLocation.maps_match_reason,
@@ -319,6 +522,12 @@ exports.analyzeDeliveryPhoto = async ({
     receiptBuffer,
     receiptMimeType,
     receiptLineItems,
+    receiptData,
+    photoTextExtraction,
+    deliveryCoordinates,
+    mapsLocation,
+    printedAddressPlacesResult,
+    gpsAddressPlacesResult,
     expectedTitle,
     expectedDescription
 }) => {
@@ -336,6 +545,27 @@ exports.analyzeDeliveryPhoto = async ({
     If no bill image is supplied, use the provided extracted bill items if any and
     say explicitly that a bill comparison could not be completed when neither is
     available. Write marathi_analysis in simple, friendly Marathi.
+
+    Decide whether the delivery photo is consistent with the bill using all supplied
+    evidence: the image, extracted bill JSON, printed photo text, valid EXIF GPS
+    coordinates ${JSON.stringify(deliveryCoordinates || {})}, the GPS-resolved Google Maps address, and Google Places searches
+    for the printed address and GPS-resolved address. A delivery is location-consistent
+    only when available address evidence does not conflict. Do not treat missing
+    optional address fields or failed lookups as proof of fraud; use needs_review
+    when evidence is insufficient. Report delivery_address_match as "match",
+    "mismatch", or "unknown" and explain briefly. Do not claim certainty that a
+    delivery is genuine solely from a map result.
+
+    Extracted delivery-photo text and address:
+    ${JSON.stringify(photoTextExtraction || {})}
+    GPS/Maps location:
+    ${JSON.stringify(mapsLocation || {})}
+    Places result for printed address:
+    ${JSON.stringify(printedAddressPlacesResult || {})}
+    Places result for GPS-resolved address:
+    ${JSON.stringify(gpsAddressPlacesResult || {})}
+    Extracted invoice/bill JSON:
+    ${JSON.stringify(receiptData || {})}
     `;
     const deliverySchema = {
         type: "object",
@@ -344,9 +574,23 @@ exports.analyzeDeliveryPhoto = async ({
             items_match: { type: "string", enum: ["yes", "no", "unclear", "unavailable"] },
             visible_tampering: { type: "boolean" },
             reasons: { type: "array", items: { type: "string" } },
+            delivery_address_text: { type: "string" },
+            delivery_address_match: { type: "string", enum: ["match", "mismatch", "unknown"] },
+            delivery_address_match_reason: { type: "string" },
+            location_match_reason: { type: "string" },
             marathi_analysis: { type: "string" }
         },
-        required: ["assessment", "items_match", "visible_tampering", "reasons", "marathi_analysis"]
+        required: [
+            "assessment",
+            "items_match",
+            "visible_tampering",
+            "reasons",
+            "delivery_address_text",
+            "delivery_address_match",
+            "delivery_address_match_reason",
+            "location_match_reason",
+            "marathi_analysis"
+        ]
     };
     const input = [{ type: "text", text: prompt }];
 
@@ -377,6 +621,75 @@ exports.analyzeDeliveryPhoto = async ({
         console.error("Delivery Photo Gemini Error:", error);
         throw new Error("Delivery photo AI analysis failed");
     }
+};
+
+const countSummaryWords = (summary) =>
+    String(summary || '').trim().split(/\s+/).filter(Boolean).length;
+
+exports.generateFinalVerificationSummary = async ({
+    proofType,
+    outcome,
+    anomalyTypes,
+    verificationData,
+    fallbackSummary
+}) => {
+    let draft = '';
+    try {
+        for (let attempt = 0; attempt < 2; attempt += 1) {
+            const retryInstruction = attempt > 0
+                ? `Your previous draft had ${countSummaryWords(draft)} words. Rewrite it to contain 100-150 words.`
+                : '';
+            const prompt = `
+            Write the final verification summary for this ${proofType} proof in clear,
+            professional Marathi. It must contain 100-150 words, counted by whitespace.
+            Summarize the actual extracted data, checks, result, and each relevant anomaly.
+            Do not invent missing information or claim certainty beyond the supplied
+            evidence. State when information or a lookup was unavailable. Return only the
+            summary in the requested JSON field.
+
+            Outcome: ${outcome}
+            Anomaly types: ${JSON.stringify(anomalyTypes || [])}
+            Verification data:
+            ${JSON.stringify(verificationData || {})}
+            ${retryInstruction}
+            `;
+            const interaction = await ai.interactions.create({
+                model: 'gemini-3.5-flash-lite',
+                input: [{ type: 'text', text: prompt }],
+                response_format: {
+                    type: 'text',
+                    mime_type: 'application/json',
+                    schema: {
+                        type: 'object',
+                        properties: {
+                            final_verification_summary: { type: 'string' }
+                        },
+                        required: ['final_verification_summary']
+                    }
+                }
+            });
+            const parsed = JSON.parse(interaction.output_text);
+            draft = String(parsed.final_verification_summary || '').trim();
+            const wordCount = countSummaryWords(draft);
+            if (wordCount >= 100 && wordCount <= 150) {
+                return {
+                    summary: draft,
+                    word_count: wordCount,
+                    status: 'generated'
+                };
+            }
+            console.warn(`Final ${proofType} verification summary was ${wordCount} words; retrying.`);
+        }
+    } catch (error) {
+        console.error(`Final ${proofType} verification summary generation failed:`, error);
+    }
+
+    const fallback = String(fallbackSummary || '').trim();
+    return {
+        summary: fallback,
+        word_count: countSummaryWords(fallback),
+        status: 'fallback'
+    };
 };
 
 // ============================================================================

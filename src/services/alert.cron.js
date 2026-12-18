@@ -10,6 +10,7 @@ const anomalyTranslations = {
     'MISSING_DELIVERY_PHOTO': "सामान मिळाल्याचा पुरावा जोडलेला नाही.",
     'DELIVERY_PHOTO_MISMATCH': "पावतीवर लिहिलेले सामान आणि डिलिव्हरी नंतर काढलेल्या फोटोमधील सामान वेगळे दिसत आहे.",
     'DELIVERY_LOCATION_MISSING': "डिलिव्हरी फोटोमध्ये ठिकाणाचे GPS निर्देशांक उपलब्ध नाहीत.",
+    'DELIVERY_LOCATION_ADDRESS_MISMATCH': "डिलिव्हरी फोटोवरील पत्ता आणि GPS/मॅप्सवरून मिळालेला पत्ता जुळत नाही.",
     'DELIVERY_EDITING_SOFTWARE': "फोटोच्या माहितीमध्ये फोटो-संपादन सॉफ्टवेअरचा उल्लेख आढळला आहे; कृपया तपासून पाहा.",
     'DELIVERY_BILL_UNAVAILABLE': "डिलिव्हरी फोटोची बिलाशी तुलना करता आली नाही, कारण या खर्चासाठी बिल उपलब्ध नाही.",
     'DELIVERY_AI_REVIEW_REQUIRED': "AI तपासणीत फोटो आणि बिलाबद्दल खात्रीशीर निष्कर्ष मिळाला नाही; कृपया स्वतः तपासा.",
@@ -63,8 +64,11 @@ cron.schedule('*/1 * * * * *', async () => {
                     const parsedDetails = typeof alertGroup.proof_details_json === 'string' 
                         ? JSON.parse(alertGroup.proof_details_json) 
                         : alertGroup.proof_details_json;      
-                    if (parsedDetails && parsedDetails.marathi_analysis) {
-                        aiDetailedFeedback = `${parsedDetails.marathi_analysis}\nतपासणीत दिसलेले मुद्दे:\n`;
+                    const summary = parsedDetails
+                        ? parsedDetails.final_verification_summary || parsedDetails.marathi_analysis
+                        : '';
+                    if (summary) {
+                        aiDetailedFeedback = `${summary}\nतपासणीत दिसलेले मुद्दे:\n`;
                     }
                 } catch (jsonErr) {
                     console.error("Failed to parse proof_details JSON for push notification:", jsonErr);

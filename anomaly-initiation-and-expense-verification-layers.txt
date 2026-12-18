@@ -76,20 +76,22 @@ LEVEL 4 - AI and evidence comparison
   Invoice:
   - Gemini analyzes the invoice or receipt image/PDF for vendor/address, date,
     total, tax, line items, context match, and Marathi analysis.
-  - OpenStreetMap Nominatim is queried using extracted vendor/address
-    information. The AI and map results feed the receipt anomaly rules below.
+  - Google Places Text Search is queried using the extracted vendor/address.
+    Gemini compares the first Places result against the original OCR fields.
+    After all checks, the final 100-150-word Marathi summary is stored with the
+    verification JSON.
 
   Delivery:
-  - The verifier selects the latest invoice file attached to the same expense.
-    It sends that bill image/PDF, any previously stored OCR line items, the
-    delivery image, and expense title/description to the delivery-specific
-    Gemini analysis.
-  - If no invoice is attached, Gemini still analyzes the delivery image against
-    the expense description. The result records comparison_available=false and
-    the verifier initiates DELIVERY_BILL_UNAVAILABLE.
-  - AI checks visible item consistency and visible signs of tampering, and can
-    return a needs-review outcome. AI visual analysis cannot prove a photo's
-    authenticity or physical capture location.
+  - Valid EXIF GPS is looked up first and its coordinates are saved. Gemini
+    extracts visible photo text, printed address, and printed coordinates.
+    Places Text Search checks the printed address and any GPS-resolved address.
+  - The final Gemini call receives the photo, extracted text, GPS/Places data,
+    expense context, and bill image/JSON/line items when available. It assesses
+    item and address consistency. If no invoice is attached, it records
+    comparison_available=false and initiates DELIVERY_BILL_UNAVAILABLE.
+  - A final 100-150-word Marathi summary is attached to verified delivery JSON
+    and all completed anomaly proof_details. AI cannot prove photo authenticity
+    or physical capture location with certainty.
 
 LEVEL 5 - Anomaly initiation rules
   Each code below is the value stored in anomaly_detections.anomaly_text.
@@ -98,7 +100,8 @@ LEVEL 5 - Anomaly initiation rules
   - DUPLICATE_RECEIPT
       Initiated when the calculated hash matches a file_hash already found in
       expense_documents. The check is global to that table, not scoped to the
-      organization or expense. It returns before Gemini is called.
+      organization or expense. It returns before OCR/Places checks but stores a
+      duplicate-only final summary and metadata in proof_details.
   - FORGERY_DETECTED
       Initiated when the processor's Software-tag heuristic matches Photoshop,
       Canva, or Snapseed. This row is inserted before Gemini runs; processing
@@ -129,6 +132,9 @@ LEVEL 5 - Anomaly initiation rules
       assessment='consistent', except a clear mismatch uses the code above.
   - DELIVERY_AI_EDITING_SUSPECTED
       Initiated when Gemini returns visible_tampering=true.
+  - DELIVERY_LOCATION_ADDRESS_MISMATCH
+      Initiated when final AI assessment finds the printed and available GPS/Maps
+      address evidence inconsistent.
 
   Delivery anomalies are written only after the Gemini call completes. Multiple
   applicable reasons create separate anomaly_detections rows with the same
@@ -144,9 +150,11 @@ LEVEL 5 - Anomaly initiation rules
 LEVEL 6 - Clean verification result
   - Invoice: if no amount/context/vendor/address anomaly was detected and the
     processor did not flag the image, the verifier sets expenses.status to
-    'approved' and inserts the AI result into verified_proofs_data.
+    'approved' and inserts the AI result, including final_verification_summary,
+    into verified_proofs_data.
   - Delivery: if no delivery anomaly reason was found, the verifier inserts the
-    AI result and delivery_id into verified_delivery_data.
+    AI result, final_verification_summary, and delivery_id into
+    verified_delivery_data.
   - Delivery verification does not approve the expense, change its amount, or
     change payment status.
   - Receipt anomalies do not explicitly change expenses.status in the
@@ -157,17 +165,20 @@ LEVEL 7 - Alert creation
   - alert.cron polls pending anomaly rows, waits at least 15 seconds, and groups
     by expense and proof_type. A receipt group and a delivery group for the same
     expense are kept separate.
-  - It uses proof_details.marathi_analysis when available and adds Marathi
-    reason text, organization/project, expense title, and amount.
+  - It uses proof_details.final_verification_summary when available, falling
+    back to marathi_analysis for older records, then adds Marathi reason text,
+    organization/project, expense title, and amount.
+  - The final AI summary targets 100-150 whitespace-delimited Marathi words and
+    is stored with its generated/fallback status and word count.
   - It groups by expense and proof_type, not by delivery_id. Multiple delivery
     photos with anomalies for one expense can be grouped into one alert; the
     query selects MAX(proof_details), so the alert may show only one of those
     photos' detailed AI analyses.
   - It inserts a notification_queue row. It marks anomaly alert status as
     'sent' once queued; this does not confirm delivery to a device.
-  - Receipt duplicate/forgery rows can lack proof_details and can be created
-    before Gemini has succeeded. Those rows can consequently be alerted without
-    a completed AI analysis. This differs from delivery anomaly creation.
+  - New duplicate receipt rows include a duplicate-only final summary even
+    though OCR is skipped. Forgery rows receive the completed proof JSON after
+    AI checks. Legacy rows may still lack proof_details.
 
 LEVEL 8 - Review status
   - anomaly_detections stores verification_status as pending, verified, or
@@ -182,7 +193,7 @@ Important accuracy and schema caveats
   heuristics. Neither one proves fraud.
 - The receipt verifier does not act on Gemini's anomaly_flags array and does not
   write CALCULATION_ERROR in the inspected implementation.
-- An OpenStreetMap lookup failure leaves the map booleans false; the receipt
+- A Places lookup failure leaves the verified map booleans false; the receipt
   verifier can then treat the lookup failure as fake-vendor/address anomalies.
 - Delivery coordinates are checked for presence and numeric range, not matched
   against a project/site geofence.
