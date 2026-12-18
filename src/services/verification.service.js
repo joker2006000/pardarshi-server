@@ -1,6 +1,8 @@
 const db = require('../config/db');
 const documentProcessor = require('../utils/documentProcessor');
 const aiService = require('./ai.service');
+const exifCheck = require('./exifCheck');
+const pixelForensics = require('./pixelForensics');
 
 const emitVerificationResult = ({
     io,
@@ -164,9 +166,15 @@ exports.runDocumentVerification = async ({
             duplicateDetails.final_verification_summary_status = duplicateSummary.status;
             const duplicateProofDetails = JSON.stringify(duplicateDetails);
             await asyncDb.query(
-                `INSERT INTO anomaly_detections (organization_id, project_id, expense_id, proof_url, anomaly_text, proof_details, verification_status, alert_message_status)
-                 VALUES (?, ?, ?, ?, 'DUPLICATE_RECEIPT', ?, 'pending', 'pending')`,
-                [organizationId, projectId, expenseId, primaryFile.location, duplicateProofDetails]
+                `INSERT INTO anomaly_detections (
+                    organization_id, project_id, expense_id, document_id, proof_type,
+                    proof_url, anomaly_text, proof_details, verification_status, alert_message_status
+                 )
+                 VALUES (
+                    ?, ?, ?, (SELECT document_id FROM expense_documents WHERE file_url = ? LIMIT 1),
+                    'expense_document', ?, 'DUPLICATE_RECEIPT', ?, 'pending', 'pending'
+                 )`,
+                [organizationId, projectId, expenseId, primaryFile.location, primaryFile.location, duplicateProofDetails]
             );
             log('Duplicate receipt anomaly saved');
             await queueVerificationNotification({
@@ -184,6 +192,58 @@ exports.runDocumentVerification = async ({
         }
         log('No duplicate receipt found');
 
+        const jpegSignature = docData.buffer.length >= 3 &&
+            docData.buffer[0] === 0xff &&
+            docData.buffer[1] === 0xd8 &&
+            docData.buffer[2] === 0xff;
+        const declaredMime = String(primaryFile.mimetype || '').toLowerCase();
+        const isJpegInvoice = jpegSignature &&
+            (!declaredMime || /^image\/(?:jpeg|jpg)$/i.test(declaredMime));
+        const imageForensics = {
+            status: isJpegInvoice ? 'completed' : 'skipped',
+            reason: isJpegInvoice ? '' : 'Forensics runs only on JPEG invoices.',
+            exif: null,
+            pixel: null
+        };
+        if (isJpegInvoice) {
+            log('Running invoice EXIF and pixel forensics');
+            try {
+                imageForensics.exif = await exifCheck.checkExif(docData.buffer);
+            } catch (error) {
+                imageForensics.exif = { status: 'error', error: error.message };
+                imageForensics.status = 'error';
+                log('Invoice EXIF forensics failed', { error: error.message });
+            }
+            try {
+                imageForensics.pixel = await pixelForensics.analyzeJpeg(docData.buffer);
+            } catch (error) {
+                imageForensics.pixel = { status: 'error', error: error.message };
+                imageForensics.status = 'error';
+                log('Invoice pixel forensics failed', { error: error.message });
+            }
+        } else {
+            log('Skipping invoice forensics for non-JPEG file', {
+                mimeType: primaryFile.mimetype || ''
+            });
+        }
+
+        const metadataEditingDetected =
+            imageForensics.exif?.known_editing_software?.length > 0 ||
+            imageForensics.exif?.date_time_mismatch === true;
+        const pixelEditingDetected = imageForensics.pixel?.suspicious === true;
+        const forensicEditingDetected =
+            docData.isForged || metadataEditingDetected || pixelEditingDetected;
+        const forensicProcessingFailed = imageForensics.status === 'error';
+        log('Invoice forensics completed', {
+            status: imageForensics.status,
+            knownEditingSoftware: imageForensics.exif?.known_editing_software || [],
+            dateTimeMismatch: imageForensics.exif?.date_time_mismatch ?? null,
+            missingCameraExifWeakSignal: imageForensics.exif?.missing_camera_exif || false,
+            pixelIndicators: imageForensics.pixel?.indicators || [],
+            forensicEditingDetected,
+            forensicProcessingFailed
+        });
+
         log('Saving invoice hash and EXIF coordinates');
         await asyncDb.query(
             `UPDATE expense_documents SET file_hash = ?, delivery_latitude = ?, delivery_longitude = ? WHERE file_url = ?`,
@@ -191,14 +251,21 @@ exports.runDocumentVerification = async ({
         );
         log('Invoice hash and EXIF coordinates saved');
 
-        if (docData.isForged) {
-            log('Editing software detected; saving forgery anomaly', { software: docData.software });
+        if (forensicEditingDetected) {
+            log('Invoice editing evidence detected; saving forgery anomaly', {
+                software: docData.software,
+                knownEditingSoftware: imageForensics.exif?.known_editing_software || [],
+                pixelIndicators: imageForensics.pixel?.indicators || []
+            });
             await asyncDb.query(
                 `INSERT INTO anomaly_detections (
-                    organization_id, project_id, expense_id, proof_url, anomaly_text,
-                    verification_status, alert_message_status
-                 ) VALUES (?, ?, ?, ?, 'FORGERY_DETECTED', 'pending', 'pending')`,
-                [organizationId, projectId, expenseId, primaryFile.location]
+                    organization_id, project_id, expense_id, document_id, proof_type,
+                    proof_url, anomaly_text, verification_status, alert_message_status
+                 ) VALUES (
+                    ?, ?, ?, (SELECT document_id FROM expense_documents WHERE file_url = ? LIMIT 1),
+                    'expense_document', ?, 'FORGERY_DETECTED', 'pending', 'pending'
+                 )`,
+                [organizationId, projectId, expenseId, primaryFile.location, primaryFile.location]
             );
         } else {
             log('No known editing software detected');
@@ -209,11 +276,13 @@ exports.runDocumentVerification = async ({
             docData.buffer,
             primaryFile.mimetype,
             title,
-            description
+            description,
+            imageForensics
         );
         log('Invoice OCR and Maps lookup completed', {
             vendorName: aiResult.vendor_name,
             vendorAddress: aiResult.matched_place_address,
+            calculationStatus: aiResult.calculation_check?.status || 'unavailable',
             placesApiStatus: aiResult.places_api_status,
             placesApiError: aiResult.places_api_error,
             mapsVendorFoundByAi: aiResult.maps_vendor_found,
@@ -236,7 +305,13 @@ exports.runDocumentVerification = async ({
 
         const parsedClaimedAmount = parseFloat(claimedAmount);
         const extractedAmount = parseFloat(aiResult.total_amount || 0);
-        const amountMismatch = Math.abs(parsedClaimedAmount - extractedAmount) > 1.0;
+        const claimedAmountAvailable = Number.isFinite(parsedClaimedAmount);
+        const extractedAmountAvailable = Number.isFinite(extractedAmount) &&
+            aiResult.total_amount !== null &&
+            aiResult.total_amount !== '';
+        const amountMismatch = !claimedAmountAvailable ||
+            !extractedAmountAvailable ||
+            Math.abs(parsedClaimedAmount - extractedAmount) > 1.0;
         const proofResult = {
             ...aiResult,
             maps_ai_vendor_found: aiResult.maps_vendor_found === true,
@@ -259,6 +334,7 @@ exports.runDocumentVerification = async ({
                 longitude: docData.longitude,
                 software: docData.software
             },
+            image_forensics: imageForensics,
             verification_checks: {
                 claimed_amount: parsedClaimedAmount,
                 extracted_amount: extractedAmount,
@@ -271,11 +347,17 @@ exports.runDocumentVerification = async ({
                 maps_vendor_found: verifiedMapsVendorFound,
                 maps_address_match: verifiedMapsAddressMatch,
                 places_api_status: aiResult.places_api_status || 'unknown',
-                forgery_detected: docData.isForged
+                forgery_detected: forensicEditingDetected,
+                forensic_processing_failed: forensicProcessingFailed,
+                calculation_status: aiResult.calculation_check?.status || 'unavailable'
             }
         };
-        const anomalyTypes = docData.isForged ? ['FORGERY_DETECTED'] : [];
+        const anomalyTypes = forensicEditingDetected ? ['FORGERY_DETECTED'] : [];
         let hasAnomaly = false;
+        if (forensicProcessingFailed) {
+            hasAnomaly = true;
+            anomalyTypes.push('INVOICE_FORENSICS_REVIEW_REQUIRED');
+        }
 
         log('Checking claimed amount against OCR amount', {
             claimedAmount: parsedClaimedAmount,
@@ -287,6 +369,29 @@ exports.runDocumentVerification = async ({
             log('Price mismatch detected');
         } else {
             log('Claimed amount matches OCR amount within tolerance');
+        }
+
+        const calculationCheck = aiResult.calculation_check || {};
+        const calculationMismatch = calculationCheck.status === 'mismatch' ||
+            calculationCheck.amount_in_words_match === 'mismatch';
+        const calculationNeedsReview = calculationCheck.status === 'review_required' ||
+            calculationCheck.amount_in_words_match === 'unclear' ||
+            !calculationCheck.status;
+        log('Checking invoice arithmetic and amount-in-words consistency', {
+            status: calculationCheck.status || 'unavailable',
+            reportedTotal: calculationCheck.reported_total || '',
+            calculatedTotal: calculationCheck.calculated_total || '',
+            amountInWordsMatch: calculationCheck.amount_in_words_match || 'unavailable',
+            details: calculationCheck.details || ''
+        });
+        if (calculationMismatch) {
+            hasAnomaly = true;
+            anomalyTypes.push('CALCULATION_ERROR');
+            log('Invoice calculation mismatch detected');
+        } else if (calculationNeedsReview) {
+            hasAnomaly = true;
+            anomalyTypes.push('CALCULATION_REVIEW_REQUIRED');
+            log('Invoice arithmetic could not be fully verified');
         }
 
         log('Checking expense context against receipt items', {
@@ -315,7 +420,7 @@ exports.runDocumentVerification = async ({
         log('Generating final invoice verification summary');
         const summaryResult = await aiService.generateFinalVerificationSummary({
             proofType: 'invoice/receipt',
-            outcome: hasAnomaly || docData.isForged ? 'failed' : 'passed',
+            outcome: hasAnomaly || forensicEditingDetected ? 'failed' : 'passed',
             anomalyTypes,
             verificationData: proofResult,
             fallbackSummary: aiResult.marathi_analysis
@@ -329,14 +434,20 @@ exports.runDocumentVerification = async ({
         for (const anomalyType of anomalyTypes) {
             if (anomalyType === 'FORGERY_DETECTED') continue;
             await asyncDb.query(
-                `INSERT INTO anomaly_detections (organization_id, project_id, expense_id, proof_url, anomaly_text, proof_details, verification_status, alert_message_status)
-                 VALUES (?, ?, ?, ?, ?, ?, 'pending', 'pending')`,
-                [organizationId, projectId, expenseId, primaryFile.location, anomalyType, fullProofDetails]
+                `INSERT INTO anomaly_detections (
+                    organization_id, project_id, expense_id, document_id, proof_type,
+                    proof_url, anomaly_text, proof_details, verification_status, alert_message_status
+                 )
+                 VALUES (
+                    ?, ?, ?, (SELECT document_id FROM expense_documents WHERE file_url = ? LIMIT 1),
+                    'expense_document', ?, ?, ?, 'pending', 'pending'
+                 )`,
+                [organizationId, projectId, expenseId, primaryFile.location, primaryFile.location, anomalyType, fullProofDetails]
             );
             log('Anomaly saved with final summary', { anomalyType });
         }
 
-        if (docData.isForged) {
+        if (forensicEditingDetected) {
             log('Attaching OCR and Maps evidence to forgery anomaly');
             await asyncDb.query(
                 `UPDATE anomaly_detections
@@ -346,7 +457,7 @@ exports.runDocumentVerification = async ({
             );
         }
 
-        if (!hasAnomaly && !docData.isForged) {
+        if (!hasAnomaly && !forensicEditingDetected) {
             log('All automated checks passed; approving expense');
             await asyncDb.query(
                 `UPDATE expenses SET status = 'approved' WHERE expense_id = ?`,
@@ -372,7 +483,7 @@ exports.runDocumentVerification = async ({
         } else {
             log('Expense remains unapproved; review anomalies', {
                 hasAnomaly,
-                isForged: docData.isForged
+                isForged: forensicEditingDetected
             });
             await queueVerificationNotification({
                 organizationId, projectId, expenseId, guestToken,

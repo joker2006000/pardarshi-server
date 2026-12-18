@@ -452,12 +452,23 @@ exports.extractDeliveryPhotoText = async ({ deliveryBuffer, deliveryMimeType }) 
 // ============================================================================
 // 1. RECEIPT OCR & GOOGLE MAPS VERIFICATION
 // ============================================================================
-exports.analyzeReceipt = async (imageBuffer, mimeType, expectedTitle, expectedDescription) => {
+exports.analyzeReceipt = async (
+    imageBuffer,
+    mimeType,
+    expectedTitle,
+    expectedDescription,
+    imageForensics = {}
+) => {
     const prompt = `
     You are a strict financial auditor for PARDARSHI.
     Analyze this receipt. Extract the vendor's name and break down their exact printed address into specific components (street/road, city/town/taluka, district, state, pincode). If a detail is missing, leave it empty.
     Evaluate if the physical items logically align with the project expense title: "${expectedTitle}" and description: "${expectedDescription}".
+    Independently check every legible bill calculation: line quantity times unit price, line totals, subtotal, discounts, taxes, and grand total. Compare the printed numeric total with the amount written in words when present. Mark a mismatch only for a clear disagreement; use review_required if a shown calculation cannot be checked because figures are missing or unreadable, and not_applicable when no arithmetic is printed to verify. Never invent amounts.
+    Consider the supplied image-forensics results as supporting signals only. A missing camera metadata signal alone is weak and does not prove editing. Include relevant arithmetic or image-forensics findings accurately and briefly in marathi_analysis.
     CRITICAL REQUIREMENT: You must provide a detailed analysis ('marathi_analysis') EXCLUSIVELY IN MARATHI. This Marathi text should thoroughly explain whether the receipt perfectly matches the expense, OR detail all the reasons and anomalies if the document is suspicious, invalid, or mismatched.
+
+    Image-forensics results:
+    ${JSON.stringify(imageForensics || {})}
     `;
 
     const receiptJsonSchema = {
@@ -473,6 +484,31 @@ exports.analyzeReceipt = async (imageBuffer, mimeType, expectedTitle, expectedDe
             total_amount: { type: "number" },
             tax_amount: { type: "number" },
             line_items: { type: "array", items: { type: "string" } },
+            calculation_check: {
+                type: "object",
+                properties: {
+                    status: {
+                        type: "string",
+                        enum: ["consistent", "mismatch", "review_required", "not_applicable"]
+                    },
+                    reported_total: { type: "string" },
+                    calculated_total: { type: "string" },
+                    amount_in_words: { type: "string" },
+                    amount_in_words_match: {
+                        type: "string",
+                        enum: ["match", "mismatch", "not_present", "unclear"]
+                    },
+                    details: { type: "string" }
+                },
+                required: [
+                    "status",
+                    "reported_total",
+                    "calculated_total",
+                    "amount_in_words",
+                    "amount_in_words_match",
+                    "details"
+                ]
+            },
             context_match: { type: "boolean" },
             anomaly_reason: { type: "string", description: "Short English reason if any anomaly is found" },
             marathi_analysis: { type: "string", description: "Detailed comprehensive analysis and feedback in Marathi about the document's validity and any anomalies." },
@@ -480,8 +516,8 @@ exports.analyzeReceipt = async (imageBuffer, mimeType, expectedTitle, expectedDe
         },
         required: [
             "vendor_name", "vendor_street", "vendor_city", "vendor_district", "vendor_state", 
-            "vendor_pincode", "receipt_date", "total_amount", "tax_amount", "line_items", 
-            "context_match", "anomaly_reason", "marathi_analysis", "anomaly_flags"
+            "vendor_pincode", "receipt_date", "total_amount", "tax_amount", "line_items",
+            "calculation_check", "context_match", "anomaly_reason", "marathi_analysis", "anomaly_flags"
         ]
     };
 
