@@ -10,6 +10,20 @@ exports.subscribe = async (req, res) => {
         const organization_id = orgs[0].organization_id;
 
         if (fcm_token) {
+            if (guest_token) {
+                const [contributors] = await db.query(`
+                    SELECT contribution_id
+                    FROM contributions
+                    WHERE access_token = ? AND organization_id = ?
+                      AND payment_status IN ('pending', 'success')
+                    LIMIT 1
+                `, [guest_token, organization_id]);
+
+                if (contributors.length === 0) {
+                    return res.status(403).json({ error: 'Invalid contributor access token for this organization' });
+                }
+            }
+
             await db.query(
                 `INSERT INTO push_subscriptions (guest_token, organization_id, fcm_token) 
                  VALUES (?, ?, ?) 

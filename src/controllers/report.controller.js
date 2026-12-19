@@ -9,9 +9,12 @@ exports.createReport = async (req, res) => {
             return res.status(403).json({ success: false, message: "Only contributors can initiate reports." });
         }
 
-        const { organization_id, project_id, expense_id, contribution_id, subject, message_text } = req.body;
+        const { expense_id, contribution_id, subject, message_text } = req.body;
         const guest = req.guest; 
         const guestToken = req.headers['x-guest-token'] || req.body.guest_token;
+        const organization_id = guest.organization_id;
+        const project_id = guest.project_id || null;
+        const resolvedContributionId = guest.contribution_id;
 
         const connection = await db.getConnection();
         try {
@@ -20,13 +23,13 @@ exports.createReport = async (req, res) => {
             // ==========================================
             // PREVENT DUPLICATE REPORTS
             // ==========================================
-            if (expense_id || contribution_id) {
+            if (expense_id || resolvedContributionId) {
                 const [existingReport] = await connection.query(
                     `SELECT report_id FROM reports 
                      WHERE access_token = ? 
                      AND (expense_id = ? OR contribution_id = ?) 
                      LIMIT 1`,
-                    [guestToken, expense_id || null, contribution_id || null]
+                    [guestToken, expense_id || null, resolvedContributionId || null]
                 );
 
                 if (existingReport.length > 0) {
@@ -49,7 +52,7 @@ exports.createReport = async (req, res) => {
                     organization_id, 
                     project_id || null, 
                     expense_id || null, 
-                    contribution_id || null,
+                    expense_id ? null : resolvedContributionId,
                     guest.contributor_name, 
                     guest.contributor_email,
                     guestToken,
@@ -88,8 +91,10 @@ exports.sendMessage = async (req, res) => {
     const connection = await db.getConnection();
     try {
         const { report_id } = req.params;
+        const token = req.headers['x-guest-token'] || req.body?.guest_token || req.query?.token;
+        const role = req.sender_role;
+        const orgId = req.params.orgId;
         const { message_text } = req.body;
-        const role = req.sender_role; 
         
         // Admins have user IDs; guests do not.
         const senderId = role === 'organization' ? (req.user.userId || req.user.id) : null;
@@ -102,6 +107,18 @@ exports.sendMessage = async (req, res) => {
 
         try {
             await connection.beginTransaction();
+
+            const [ownedReport] = await connection.query(
+                `SELECT report_id FROM reports
+                 WHERE report_id = ?
+                   AND (? = 'organization' OR access_token = ?)
+                   AND (? IS NULL OR organization_id = ?)`,
+                [report_id, role, token || null, orgId || null, orgId || null]
+            );
+            if (ownedReport.length === 0) {
+                await connection.rollback();
+                return res.status(404).json({ success: false, message: "Report not found" });
+            }
 
             // 1. Insert the message
             const [msgResult] = await connection.query(
@@ -146,8 +163,10 @@ exports.sendMessage = async (req, res) => {
                 `SELECT r.organization_id, r.access_token, r.subject, o.slug 
                  FROM reports r 
                  JOIN organizations o ON r.organization_id = o.organization_id 
-                 WHERE r.report_id = ?`,
-                [report_id]
+                 WHERE r.report_id = ?
+                   AND (? = 'organization' OR r.access_token = ?)
+                   AND (? IS NULL OR r.organization_id = ?)`,
+                [report_id, role, token || null, orgId || null, orgId || null]
             );
 
             if (reportInfo.length > 0) {
@@ -200,6 +219,9 @@ exports.sendMessage = async (req, res) => {
 exports.getReportDetailsAndChat = async (req, res) => {
     try {
         const { report_id } = req.params;
+        const token = req.headers['x-guest-token'] || req.query.token;
+        const role = req.sender_role;
+        const orgId = req.params.orgId;
 
         // 1. Fetch deep metadata about the report, the project, and the specific transaction
        // 1. Fetch deep metadata about the report, the project, and the specific transaction
@@ -213,8 +235,10 @@ exports.getReportDetailsAndChat = async (req, res) => {
              LEFT JOIN organization_projects p ON r.project_id = p.project_id
              LEFT JOIN expenses e ON r.expense_id = e.expense_id
              LEFT JOIN contributions c ON r.contribution_id = c.contribution_id
-             WHERE r.report_id = ?`,
-            [report_id]
+             WHERE r.report_id = ?
+               AND (? = 'organization' OR r.access_token = ?)
+               AND (? IS NULL OR r.organization_id = ?)`,
+            [report_id, role, token || null, orgId || null, orgId || null]
         );
 
         if (reportMeta.length === 0) {
@@ -310,8 +334,9 @@ exports.updateReportStatus = async (req, res) => {
         }
 
         await db.query(
-            `UPDATE reports SET status = ?, resolved_at = IF(? IN ('resolved', 'closed'), NOW(), NULL) WHERE report_id = ?`,
-            [status, status, report_id]
+            `UPDATE reports SET status = ?, resolved_at = IF(? IN ('resolved', 'closed'), NOW(), NULL)
+             WHERE report_id = ? AND organization_id = ?`,
+            [status, status, report_id, req.params.orgId]
         );
 
         res.status(200).json({ success: true, message: `Report marked as ${status}.` });

@@ -149,18 +149,44 @@ exports.initiateFormPayment = async (req, res) => {
         
         const submissionId = submissionResult.insertId;
 
+        // Generate the contributor key before payment starts, so the notification
+        // and every later contribution record use the same key for this attempt.
+        const secureToken = crypto.randomBytes(16).toString('hex');
+        const cashfreeOrderId = `ORD_CONT_${submissionId}_${Date.now()}`;
+
+        await connection.query(`
+            INSERT INTO contributions (
+                organization_id, project_id, form_id, submission_id, contributor_name,
+                contributor_email, contributor_mobile, amount, payment_status,
+                payment_gateway, payment_id, payment_method, access_token, notes
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', 'cashfree', ?, 'pending', ?, 'Payment initiated')
+        `, [
+            orgDetails.organization_id,
+            orgDetails.project_id,
+            form_id,
+            submissionId,
+            finalName,
+            finalEmail,
+            finalPhone,
+            parseFloat(amount),
+            cashfreeOrderId,
+            secureToken
+        ]);
+
+        // Persist pending access before calling Cashfree, so the notification link
+        // works immediately even in prototype/demo mode without a payment.
+        await connection.commit();
+
         if (cleanMobile.length >= 10) {
-            await sendWhatsAppNotification(
+            void sendWhatsAppNotification(
                 finalName,
                 finalPhone,
                 parseFloat(amount),
                 orgDetails.organization_id,
                 orgDetails.project_id,
-                null
+                secureToken
             );
         }
-
-        const cashfreeOrderId = `ORD_CONT_${submissionId}_${Date.now()}`;
 
         const orderResponse = await cashfreeService.createOrder({
             order_id: cashfreeOrderId,
@@ -175,7 +201,8 @@ exports.initiateFormPayment = async (req, res) => {
                 org_id: orgDetails.organization_id.toString(),
                 form_id: form_id.toString(),
                 submission_id: submissionId.toString(),
-                project_id: orgDetails.project_id ? orgDetails.project_id.toString() : "0"
+                project_id: orgDetails.project_id ? orgDetails.project_id.toString() : "0",
+                access_token: secureToken
             }
         });
 
@@ -308,8 +335,10 @@ exports.cashfreeWebhook = async (req, res) => {
 
             // Handle Contribution
             if (transactionType === "contribution") {
-                const [existing] = await db.query(`SELECT contribution_id FROM contributions WHERE payment_id = ?`, [order.order_id]);
-                if (existing.length > 0) return res.status(200).send("Already processed");
+                const [existing] = await db.query(`SELECT contribution_id, payment_status FROM contributions WHERE payment_id = ?`, [order.order_id]);
+                if (existing.length > 0 && existing[0].payment_status === 'success') {
+                    return res.status(200).send("Already processed");
+                }
 
                 let targetProjectId = order.order_tags.project_id !== "0" ? order.order_tags.project_id : null;
                 if (!targetProjectId && order.order_tags.form_id) {
@@ -317,16 +346,25 @@ exports.cashfreeWebhook = async (req, res) => {
                     if (proj.length > 0) targetProjectId = proj[0].project_id;
                 }
 
-                // Generate the unguessable magic token
-                const secureToken = crypto.randomBytes(16).toString('hex');
+                // Reuse the token created before payment initiation.
+                const secureToken = order.order_tags.access_token || crypto.randomBytes(16).toString('hex');
 
-                // Add access_token to the INSERT query
-                await db.query(`
-                    INSERT INTO contributions (
-                        organization_id, project_id, form_id, submission_id, contributor_name, contributor_email, contributor_mobile, 
-                        amount, payment_status, payment_gateway, payment_id, payment_method, access_token, notes
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'success', 'cashfree', ?, ?, ?, ?)
-                `, [orgId, targetProjectId, order.order_tags.form_id, order.order_tags.submission_id, customer.customer_name, customer.customer_email, customer.customer_phone, actualAmountPaid, order.order_id, paymentMethod, secureToken, extraDetails]);
+                if (existing.length > 0) {
+                    await db.query(`
+                        UPDATE contributions
+                        SET organization_id = ?, project_id = ?, payment_status = 'success',
+                            payment_gateway = 'cashfree', payment_method = ?, access_token = ?,
+                            amount = ?, notes = ?
+                        WHERE contribution_id = ?
+                    `, [orgId, targetProjectId, paymentMethod, secureToken, actualAmountPaid, extraDetails, existing[0].contribution_id]);
+                } else {
+                    await db.query(`
+                        INSERT INTO contributions (
+                            organization_id, project_id, form_id, submission_id, contributor_name, contributor_email, contributor_mobile,
+                            amount, payment_status, payment_gateway, payment_id, payment_method, access_token, notes
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'success', 'cashfree', ?, ?, ?, ?)
+                    `, [orgId, targetProjectId, order.order_tags.form_id, order.order_tags.submission_id, customer.customer_name, customer.customer_email, customer.customer_phone, actualAmountPaid, order.order_id, paymentMethod, secureToken, extraDetails]);
+                }
 
 
                 // Math Updates for Contributions
@@ -430,8 +468,13 @@ exports.verifyPayment = async (req, res) => {
             await connection.beginTransaction();
 
             if (transactionType === "contribution") {
-                const [existing] = await connection.query(`SELECT contribution_id FROM contributions WHERE payment_id = ?`, [order_id]);
-                
+                const [existing] = await connection.query(`SELECT contribution_id, payment_status FROM contributions WHERE payment_id = ?`, [order_id]);
+
+                if (existing.length > 0 && existing[0].payment_status === 'success') {
+                    await connection.commit();
+                    return res.status(200).json({ success: true, alreadyProcessed: true });
+                }
+
                 if (existing.length === 0) {
                     let targetProjectId = tags.project_id && tags.project_id !== "0" ? tags.project_id : null;
                     if (!targetProjectId && tags.form_id) {
@@ -439,8 +482,8 @@ exports.verifyPayment = async (req, res) => {
                         if (proj.length > 0) targetProjectId = proj[0].project_id;
                     }
 
-                    // Generate the secure token
-                    const secureToken = require('crypto').randomBytes(16).toString('hex');
+                    // Reuse the token created before payment initiation.
+                    const secureToken = tags.access_token || require('crypto').randomBytes(16).toString('hex');
 
                     // Insert using order_id and orderData (NO 'order' variables)
                     await connection.query(`
@@ -476,7 +519,43 @@ exports.verifyPayment = async (req, res) => {
                             WHERE project_id = ?
                         `, [paidAmount, paidAmount, targetProjectId]);
                     }
+                } else {
+                    let targetProjectId = tags.project_id && tags.project_id !== "0" ? tags.project_id : null;
+                    if (!targetProjectId && tags.form_id) {
+                        const [proj] = await connection.query(`SELECT project_id FROM organization_projects WHERE form_id = ?`, [tags.form_id]);
+                        if (proj.length > 0) targetProjectId = proj[0].project_id;
+                    }
 
+                    const secureToken = tags.access_token || crypto.randomBytes(16).toString('hex');
+                    await connection.query(`
+                        UPDATE contributions
+                        SET organization_id = ?, project_id = ?, payment_status = 'success',
+                            payment_gateway = 'cashfree', payment_method = ?, amount = ?,
+                            access_token = ?, notes = ?
+                        WHERE contribution_id = ?
+                    `, [
+                        tags.org_id,
+                        targetProjectId,
+                        paymentMethod,
+                        paidAmount,
+                        secureToken,
+                        "Verified via Return URL",
+                        existing[0].contribution_id
+                    ]);
+
+                    await connection.query(`
+                        UPDATE organizations
+                        SET total_received = total_received + ?, remaining_balance = remaining_balance + ?
+                        WHERE organization_id = ?
+                    `, [paidAmount, paidAmount, tags.org_id]);
+
+                    if (targetProjectId) {
+                        await connection.query(`
+                            UPDATE organization_projects
+                            SET total_received = total_received + ?, remaining_balance = remaining_balance + ?
+                            WHERE project_id = ?
+                        `, [paidAmount, paidAmount, targetProjectId]);
+                    }
                 }
             } 
             else if (transactionType === "expense") {

@@ -12,11 +12,12 @@ exports.verifyGuestToken = async (req, res, next) => {
             });
         }
 
-        // Query the database to find the successful contribution tied to this exact token
+        // Pending and successful contribution attempts are both valid access keys.
+        // This allows the contributor link to work immediately, before payment.
         const [rows] = await db.query(
             `SELECT contribution_id, organization_id, project_id, contributor_name, contributor_email 
              FROM contributions 
-             WHERE access_token = ? AND payment_status = 'success'`, 
+             WHERE access_token = ? AND payment_status IN ('pending', 'success')`, 
             [token]
         );
 
