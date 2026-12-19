@@ -51,10 +51,10 @@ const sendWhatsAppNotification = async (name, phone, amount, orgId, projectId, a
         }
 
         // Construct the correct dynamic public link
-       const profileLink = `${frontendUrl}/org?org=${orgSlug}&token=${accessToken}`;
+       const profileLink = `${frontendUrl}/org?org=${orgSlug}${accessToken ? `&token=${accessToken}` : ""}`;
 
         // Send to the real contributor's mobile number
-        await fetch(`${whatsappUrl}/api/send-message`, {
+        const response = await fetch(`${whatsappUrl}/api/send-message`, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({
@@ -66,6 +66,9 @@ const sendWhatsAppNotification = async (name, phone, amount, orgId, projectId, a
                 link: profileLink // Send the dynamic profile link
             })
         });
+        if (!response.ok) {
+            throw new Error(`WhatsApp server returned HTTP ${response.status}`);
+        }
     } catch (error) {
         console.error("WhatsApp Notification Error:", error);
     }
@@ -165,6 +168,17 @@ exports.initiateFormPayment = async (req, res) => {
         });
 
         await connection.commit();
+
+        if (cleanMobile.length >= 10) {
+            await sendWhatsAppNotification(
+                finalName,
+                finalPhone,
+                parseFloat(amount),
+                orgDetails.organization_id,
+                orgDetails.project_id,
+                null
+            );
+        }
 
         res.status(200).json({
             success: true,
@@ -329,8 +343,6 @@ exports.cashfreeWebhook = async (req, res) => {
                     `, [actualAmountPaid, actualAmountPaid, targetProjectId]);
                 }
 
-                // ADDED: Trigger Real WhatsApp Notification
-               await sendWhatsAppNotification(customer.customer_name, customer.customer_phone, actualAmountPaid, orgId, targetProjectId, secureToken);
             } 
             
             // Handle Expense
@@ -464,15 +476,6 @@ exports.verifyPayment = async (req, res) => {
                         `, [paidAmount, paidAmount, targetProjectId]);
                     }
 
-                    // Trigger Real WhatsApp Notification
-                    await sendWhatsAppNotification(
-                        orderData.customer_details.customer_name, 
-                        orderData.customer_details.customer_phone, 
-                        paidAmount, 
-                        tags.org_id, 
-                        targetProjectId, 
-                        secureToken
-                    );
                 }
             } 
             else if (transactionType === "expense") {
