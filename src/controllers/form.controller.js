@@ -107,7 +107,7 @@ exports.publishForm = async (req, res) => {
         const cleanTitle = slugify(formTitle, { lower: true, strict: true, trim: true });
         const publicSlug = `${orgSlug}-${cleanTitle}`;
         
-        const frontendUrl = process.env.FRONTEND_URL || 'https://yourdomain.com';
+        const frontendUrl = (process.env.FRONTEND_URL || 'https://pardarshi.online').replace(/\/+$/, '');
         const publicUrl = `${frontendUrl}/form/${publicSlug}`;
 
         // Generate QR code buffer

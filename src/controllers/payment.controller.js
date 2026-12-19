@@ -20,7 +20,7 @@ const convertToEnglishDigits = (str) => {
 const sendWhatsAppNotification = async (name, phone, amount, orgId, projectId, accessToken) => {
     try {
         const whatsappUrl = process.env.WHATSAPP_SERVER_URL;
-        const frontendUrl = process.env.FRONTEND_URL || 'http://localhost:3000'; // Uses your env variable
+        const frontendUrl = (process.env.FRONTEND_URL || 'https://pardarshi.online').replace(/\/+$/, '');
         
         if (!whatsappUrl) {
             console.log("WhatsApp server URL not configured in .env");
@@ -148,6 +148,18 @@ exports.initiateFormPayment = async (req, res) => {
         `, [form_id, orgDetails.organization_id, finalName, finalEmail, finalPhone, JSON.stringify(answers), req.ip]);
         
         const submissionId = submissionResult.insertId;
+
+        if (cleanMobile.length >= 10) {
+            await sendWhatsAppNotification(
+                finalName,
+                finalPhone,
+                parseFloat(amount),
+                orgDetails.organization_id,
+                orgDetails.project_id,
+                null
+            );
+        }
+
         const cashfreeOrderId = `ORD_CONT_${submissionId}_${Date.now()}`;
 
         const orderResponse = await cashfreeService.createOrder({
@@ -168,17 +180,6 @@ exports.initiateFormPayment = async (req, res) => {
         });
 
         await connection.commit();
-
-        if (cleanMobile.length >= 10) {
-            await sendWhatsAppNotification(
-                finalName,
-                finalPhone,
-                parseFloat(amount),
-                orgDetails.organization_id,
-                orgDetails.project_id,
-                null
-            );
-        }
 
         res.status(200).json({
             success: true,

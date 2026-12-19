@@ -76,7 +76,7 @@ exports.createOrder = async (orderData) => {
             // Order tags hold the DB IDs for the webhook retrieval
             order_tags: orderData.tags, 
             order_meta: {
-           return_url: `${process.env.FRONTEND_URL || 'http://localhost:3000'}/payment-status?order_id=${orderData.order_id}`
+           return_url: `${(process.env.FRONTEND_URL || 'https://pardarshi.online').replace(/\/+$/, '')}/payment-status?order_id=${orderData.order_id}`
             },
             order_splits: [
                 {
