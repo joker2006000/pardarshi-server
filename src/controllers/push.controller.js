@@ -27,7 +27,9 @@ exports.subscribe = async (req, res) => {
             await db.query(
                 `INSERT INTO push_subscriptions (guest_token, organization_id, fcm_token) 
                  VALUES (?, ?, ?) 
-                 ON DUPLICATE KEY UPDATE fcm_token = VALUES(fcm_token)`,
+                 ON DUPLICATE KEY UPDATE
+                    guest_token = VALUES(guest_token),
+                    fcm_token = VALUES(fcm_token)`,
                 [guest_token, organization_id, fcm_token]
             );
             return res.status(201).json({ success: true, mode: 'fcm' });

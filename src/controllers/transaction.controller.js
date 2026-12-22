@@ -576,10 +576,23 @@ exports.createAnnouncement = async (req, res) => {
         const displayStatus = status === 'hide' ? 'hide' : 'show';
         
         // Fetch created_by from the authenticated user
-        const created_by = req.user ? req.user.user_id : 1; 
+        let created_by = req.user
+            ? (req.user.userId || req.user.id || req.user.user_id)
+            : null;
 
         if (!text_information) {
             return res.status(400).json({ error: "Announcement text is required." });
+        }
+
+        if (!created_by) {
+            const [organizations] = await connection.query(
+                `SELECT created_by FROM organizations WHERE organization_id = ?`,
+                [organization_id]
+            );
+            if (organizations.length === 0) {
+                return res.status(404).json({ error: "Organization not found." });
+            }
+            created_by = organizations[0].created_by;
         }
 
         // Start transaction

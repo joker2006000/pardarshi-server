@@ -1,0 +1,566 @@
+-- ==============================================================================
+-- PARDARSHI DATABASE - COMPLETE CONSOLIDATED FINAL SCHEMA
+-- ==============================================================================
+
+CREATE DATABASE IF NOT EXISTS defaultdb
+    CHARACTER SET utf8mb4
+    COLLATE utf8mb4_unicode_ci;
+
+USE defaultdb;
+
+-- =============================================
+-- 1. USERS
+-- =============================================
+CREATE TABLE users (
+    user_id BIGINT PRIMARY KEY AUTO_INCREMENT,
+    name VARCHAR(150) NOT NULL,
+    email VARCHAR(191) UNIQUE,
+    mobile_no VARCHAR(20) UNIQUE,
+    password_hash VARCHAR(255) NOT NULL,
+    profile_pic_url VARCHAR(500),
+    is_platform_admin BOOLEAN DEFAULT FALSE,
+    status ENUM('active', 'inactive', 'banned') DEFAULT 'active',
+    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+-- =============================================
+-- 2. ORGANIZATIONS
+-- =============================================
+CREATE TABLE organizations (
+    organization_id BIGINT PRIMARY KEY AUTO_INCREMENT,
+    name VARCHAR(255) NOT NULL,
+    slug VARCHAR(191) UNIQUE NOT NULL,
+    logo_url VARCHAR(500),
+    profile_pic_url VARCHAR(500),
+    description TEXT,
+    category VARCHAR(100),
+    type VARCHAR(100),
+    email VARCHAR(191),
+    mobile_no VARCHAR(20),
+    whatsapp_number VARCHAR(20),
+    website_url VARCHAR(500),
+    city VARCHAR(100),
+    district VARCHAR(100),
+    state VARCHAR(100),
+    established_year YEAR,
+    status ENUM('active', 'inactive', 'pending') DEFAULT 'active',
+    total_received DECIMAL(15,2) DEFAULT 0.00,
+    total_expenses DECIMAL(15,2) DEFAULT 0.00,
+    remaining_balance DECIMAL(15,2) DEFAULT 0.00,
+    created_by BIGINT NOT NULL,
+    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+    bank_account_name VARCHAR(255) NULL,
+    bank_account_number VARCHAR(100) NULL,
+    bank_ifsc_code VARCHAR(20) NULL,
+    upi_id VARCHAR(100) NULL,
+    cashfree_vendor_id VARCHAR(100) NULL UNIQUE,
+
+    FOREIGN KEY (created_by) REFERENCES users(user_id) ON DELETE RESTRICT
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+-- =============================================
+-- PUSH NOTIFICATION QUEUE
+-- =============================================
+CREATE TABLE notification_queue (
+    id BIGINT PRIMARY KEY AUTO_INCREMENT,
+    organization_id BIGINT NOT NULL,
+    guest_token VARCHAR(100) DEFAULT NULL,
+    title VARCHAR(255) NOT NULL,
+    body TEXT NOT NULL,
+    url VARCHAR(500) DEFAULT NULL,
+    status VARCHAR(32) NOT NULL DEFAULT 'pending',
+    is_alarm TINYINT(1) NOT NULL DEFAULT 0,
+    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+
+    KEY idx_notification_queue_status_alarm_id (status, is_alarm, id),
+    KEY idx_notification_queue_org_guest (organization_id, guest_token),
+    FOREIGN KEY (organization_id) REFERENCES organizations(organization_id) ON DELETE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+-- =============================================
+-- PUSH SUBSCRIPTIONS
+-- =============================================
+CREATE TABLE push_subscriptions (
+    id BIGINT PRIMARY KEY AUTO_INCREMENT,
+    guest_token VARCHAR(100) DEFAULT NULL,
+    organization_id BIGINT NOT NULL,
+    fcm_token VARCHAR(512) NOT NULL,
+    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+
+    UNIQUE KEY unique_org_fcm_token (organization_id, fcm_token),
+    KEY idx_push_subscriptions_org_guest (organization_id, guest_token),
+    FOREIGN KEY (organization_id) REFERENCES organizations(organization_id) ON DELETE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+-- =============================================
+-- 3. ORGANIZATION MEMBERS
+-- =============================================
+CREATE TABLE organization_members (
+    id BIGINT PRIMARY KEY AUTO_INCREMENT,
+    organization_id BIGINT NOT NULL,
+    user_id BIGINT NOT NULL,
+    role ENUM('owner', 'admin', 'editor', 'member', 'viewer') DEFAULT 'viewer',
+    status ENUM('active', 'left', 'removed') DEFAULT 'active',
+    joined_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+
+    UNIQUE KEY unique_member (organization_id, user_id),
+    FOREIGN KEY (organization_id) REFERENCES organizations(organization_id) ON DELETE CASCADE,
+    FOREIGN KEY (user_id) REFERENCES users(user_id) ON DELETE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+-- =============================================
+-- 4. ORGANIZATION INVITATIONS
+-- =============================================
+CREATE TABLE organization_invitations (
+    invitation_id BIGINT PRIMARY KEY AUTO_INCREMENT,
+    organization_id BIGINT NOT NULL,
+    email VARCHAR(191),
+    mobile_no VARCHAR(20),
+    role ENUM('admin', 'editor', 'viewer') NOT NULL,
+    token VARCHAR(100) UNIQUE NOT NULL,
+    invited_by BIGINT NOT NULL,
+    status ENUM('pending', 'accepted', 'expired', 'cancelled') DEFAULT 'pending',
+    expires_at TIMESTAMP NULL,
+    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+
+    FOREIGN KEY (organization_id) REFERENCES organizations(organization_id) ON DELETE CASCADE,
+    FOREIGN KEY (invited_by) REFERENCES users(user_id) ON DELETE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+-- =============================================
+-- 5. FORMS
+-- =============================================
+CREATE TABLE forms (
+    form_id BIGINT PRIMARY KEY AUTO_INCREMENT,
+    organization_id BIGINT NOT NULL,
+    title VARCHAR(255) NOT NULL,
+    description TEXT,
+    picture_url VARCHAR(500),
+    public_slug VARCHAR(191),
+    public_url VARCHAR(500),
+    qr_code_url VARCHAR(500),
+    is_published BOOLEAN DEFAULT FALSE,
+    is_active BOOLEAN DEFAULT TRUE,
+    thank_you_message TEXT,
+    whatsapp_template TEXT,
+    created_by BIGINT NOT NULL,
+    published_at TIMESTAMP NULL,
+    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+
+    FOREIGN KEY (organization_id) REFERENCES organizations(organization_id) ON DELETE CASCADE,
+    FOREIGN KEY (created_by) REFERENCES users(user_id) ON DELETE RESTRICT,
+    UNIQUE KEY unique_org_slug (organization_id, public_slug)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+-- =============================================
+-- 6. FORM FIELDS
+-- =============================================
+CREATE TABLE form_fields (
+    field_id BIGINT PRIMARY KEY AUTO_INCREMENT,
+    form_id BIGINT NOT NULL,
+    label VARCHAR(255) NOT NULL,
+    field_type ENUM('text', 'textarea', 'number', 'email', 'phone', 'select', 'radio', 'checkbox', 'file', 'amount') NOT NULL,
+    options JSON,
+    is_required BOOLEAN DEFAULT FALSE,
+    placeholder VARCHAR(255),
+    sort_order INT DEFAULT 0,
+
+    FOREIGN KEY (form_id) REFERENCES forms(form_id) ON DELETE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+-- =============================================
+-- 7. FORM SUBMISSIONS
+-- =============================================
+CREATE TABLE form_submissions (
+    submission_id BIGINT PRIMARY KEY AUTO_INCREMENT,
+    form_id BIGINT NOT NULL,
+    organization_id BIGINT NOT NULL,
+    contributor_name VARCHAR(150),
+    contributor_email VARCHAR(191),
+    contributor_mobile VARCHAR(20),
+    answers JSON,
+    submitted_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    ip_address VARCHAR(45),
+
+    FOREIGN KEY (form_id) REFERENCES forms(form_id) ON DELETE CASCADE,
+    FOREIGN KEY (organization_id) REFERENCES organizations(organization_id) ON DELETE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+-- =============================================
+-- 8. ORGANIZATION PROJECTS
+-- =============================================
+CREATE TABLE organization_projects (
+    project_id BIGINT PRIMARY KEY AUTO_INCREMENT,
+    organization_id BIGINT NOT NULL,
+    form_id BIGINT NULL,
+    name VARCHAR(255) NOT NULL,
+    slug VARCHAR(191) UNIQUE NULL,
+    project_slug VARCHAR(191) UNIQUE,
+    description TEXT,
+    picture_url VARCHAR(500),
+    total_received DECIMAL(15,2) DEFAULT 0.00,
+    total_expenses DECIMAL(15,2) DEFAULT 0.00,
+    remaining_balance DECIMAL(15,2) DEFAULT 0.00,
+    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+
+    FOREIGN KEY (organization_id) REFERENCES organizations(organization_id) ON DELETE CASCADE,
+    FOREIGN KEY (form_id) REFERENCES forms(form_id) ON DELETE SET NULL
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+-- =============================================
+-- 9. PROJECT PICTURES
+-- =============================================
+CREATE TABLE project_pictures (
+    picture_id BIGINT PRIMARY KEY AUTO_INCREMENT,
+    project_id BIGINT NOT NULL,
+    picture_url VARCHAR(500) NOT NULL,
+    display_order INT DEFAULT 0,
+    uploaded_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+
+    FOREIGN KEY (project_id) REFERENCES organization_projects(project_id) ON DELETE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+-- =============================================
+-- 10. CONTRIBUTIONS (Money Received)
+-- =============================================
+CREATE TABLE contributions (
+    contribution_id BIGINT PRIMARY KEY AUTO_INCREMENT,
+    organization_id BIGINT NOT NULL,
+    project_id BIGINT NULL,
+    form_id BIGINT NULL,
+    submission_id BIGINT NULL,
+    user_id BIGINT NULL,
+    contributor_name VARCHAR(150),
+    contributor_email VARCHAR(191),
+    contributor_mobile VARCHAR(20),
+    amount DECIMAL(12,2) NOT NULL,
+    currency VARCHAR(10) DEFAULT 'INR',
+    payment_status ENUM('pending', 'success', 'failed', 'refunded') DEFAULT 'pending',
+    payment_gateway VARCHAR(50),
+    payment_id VARCHAR(191),
+    payment_method VARCHAR(50),
+    access_token VARCHAR(100) UNIQUE,
+    whatsapp_sent BOOLEAN DEFAULT FALSE,
+    whatsapp_sent_at TIMESTAMP NULL,
+    notes TEXT,
+    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+
+    CONSTRAINT chk_contribution_positive CHECK (amount > 0),
+    FOREIGN KEY (organization_id) REFERENCES organizations(organization_id) ON DELETE CASCADE,
+    CONSTRAINT fk_contribution_project FOREIGN KEY (project_id) REFERENCES organization_projects(project_id) ON DELETE SET NULL,
+    FOREIGN KEY (form_id) REFERENCES forms(form_id) ON DELETE SET NULL,
+    FOREIGN KEY (submission_id) REFERENCES form_submissions(submission_id) ON DELETE SET NULL,
+    FOREIGN KEY (user_id) REFERENCES users(user_id) ON DELETE SET NULL
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+-- =============================================
+-- 11. EXPENSES
+-- =============================================
+CREATE TABLE expenses (
+    expense_id BIGINT PRIMARY KEY AUTO_INCREMENT,
+    organization_id BIGINT NOT NULL,
+    project_id BIGINT NULL,
+    title VARCHAR(255) NOT NULL,
+    description TEXT,
+    amount DECIMAL(12,2) NOT NULL,
+    expense_date DATE NOT NULL,
+    category VARCHAR(100),
+    is_online_payment BOOLEAN DEFAULT FALSE,
+    payment_mode ENUM('online', 'offline') DEFAULT 'offline',
+    payment_method VARCHAR(50),
+    payment_status ENUM('pending', 'success', 'failed', 'refunded') DEFAULT 'pending',
+    payment_gateway VARCHAR(50) NULL,
+    payment_id VARCHAR(191) NULL,
+    paid_at TIMESTAMP NULL,
+    status ENUM('pending', 'approved', 'paid', 'rejected') DEFAULT 'pending',
+    created_by BIGINT NOT NULL,
+    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+
+    CONSTRAINT chk_expense_positive CHECK (amount > 0),
+    FOREIGN KEY (organization_id) REFERENCES organizations(organization_id) ON DELETE CASCADE,
+    CONSTRAINT fk_expense_project FOREIGN KEY (project_id) REFERENCES organization_projects(project_id) ON DELETE SET NULL,
+    FOREIGN KEY (created_by) REFERENCES users(user_id) ON DELETE RESTRICT
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+-- =============================================
+-- 12. EXPENSE DOCUMENTS (Bills / Receipts)
+-- =============================================
+CREATE TABLE expense_documents (
+    document_id BIGINT PRIMARY KEY AUTO_INCREMENT,
+    expense_id BIGINT NOT NULL,
+    file_url VARCHAR(500) NOT NULL,
+    file_name VARCHAR(255),
+    file_type VARCHAR(50),
+    file_hash CHAR(64) DEFAULT NULL,
+    delivery_latitude DECIMAL(10,8) DEFAULT NULL,
+    delivery_longitude DECIMAL(11,8) DEFAULT NULL,
+    uploaded_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+
+    KEY idx_expense_documents_file_hash (file_hash),
+    FOREIGN KEY (expense_id) REFERENCES expenses(expense_id) ON DELETE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+-- =============================================
+-- 13. DELIVERY PROOFS (Geo-Tagged Delivery Media)
+-- =============================================
+CREATE TABLE delivery_proofs (
+    delivery_id BIGINT NOT NULL AUTO_INCREMENT,
+    expense_id BIGINT NOT NULL,
+    file_url VARCHAR(500) NOT NULL,
+    file_name VARCHAR(255) DEFAULT NULL,
+    file_type VARCHAR(50) DEFAULT NULL,
+    latitude DECIMAL(10,8) DEFAULT NULL,
+    longitude DECIMAL(11,8) DEFAULT NULL,
+    uploaded_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+
+    PRIMARY KEY (delivery_id),
+    KEY idx_delivery_expense (expense_id),
+    CONSTRAINT fk_delivery_expense FOREIGN KEY (expense_id) REFERENCES expenses(expense_id) ON DELETE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+-- =============================================
+-- 14. VERIFIED PROOFS DATA (AI Extraction for Expense Documents)
+-- =============================================
+CREATE TABLE verified_proofs_data (
+    verified_proof_id BIGINT NOT NULL AUTO_INCREMENT,
+    organization_id BIGINT NOT NULL,
+    project_id BIGINT DEFAULT NULL,
+    expense_id BIGINT NOT NULL,
+    document_id BIGINT NOT NULL,
+    information JSON DEFAULT NULL,
+    created_at TIMESTAMP NULL DEFAULT CURRENT_TIMESTAMP,
+
+    PRIMARY KEY (verified_proof_id),
+    KEY idx_vproofs_expense (expense_id),
+    KEY idx_vproofs_document (document_id),
+    CONSTRAINT fk_vproofs_org FOREIGN KEY (organization_id) REFERENCES organizations(organization_id) ON DELETE CASCADE,
+    CONSTRAINT fk_vproofs_proj FOREIGN KEY (project_id) REFERENCES organization_projects(project_id) ON DELETE CASCADE,
+    CONSTRAINT fk_vproofs_exp FOREIGN KEY (expense_id) REFERENCES expenses(expense_id) ON DELETE CASCADE,
+    CONSTRAINT fk_vproofs_doc FOREIGN KEY (document_id) REFERENCES expense_documents(document_id) ON DELETE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+-- =============================================
+-- 15. VERIFIED DELIVERY DATA (AI Extraction for Delivery Proofs)
+-- =============================================
+CREATE TABLE verified_delivery_data (
+    verified_delivery_id BIGINT NOT NULL AUTO_INCREMENT,
+    organization_id BIGINT NOT NULL,
+    project_id BIGINT DEFAULT NULL,
+    expense_id BIGINT NOT NULL,
+    delivery_id BIGINT NOT NULL,
+    ai_analysis JSON DEFAULT NULL,
+    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+
+    PRIMARY KEY (verified_delivery_id),
+    KEY idx_vdd_expense (expense_id),
+    KEY idx_vdd_delivery (delivery_id),
+    CONSTRAINT fk_vdd_org FOREIGN KEY (organization_id) REFERENCES organizations(organization_id) ON DELETE CASCADE,
+    CONSTRAINT fk_vdd_proj FOREIGN KEY (project_id) REFERENCES organization_projects(project_id) ON DELETE CASCADE,
+    CONSTRAINT fk_vdd_exp FOREIGN KEY (expense_id) REFERENCES expenses(expense_id) ON DELETE CASCADE,
+    CONSTRAINT fk_vdd_del FOREIGN KEY (delivery_id) REFERENCES delivery_proofs(delivery_id) ON DELETE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+-- =============================================
+-- 16. ANNOUNCEMENTS
+-- =============================================
+CREATE TABLE announcements (
+    announcement_id BIGINT NOT NULL AUTO_INCREMENT,
+    organization_id BIGINT NOT NULL,
+    project_id BIGINT DEFAULT NULL,
+    expense_id BIGINT DEFAULT NULL,
+    verified_proof_id BIGINT DEFAULT NULL,
+    text_information TEXT NOT NULL,
+    status ENUM('show', 'hide') DEFAULT 'show',
+    created_by BIGINT NOT NULL,
+    created_at TIMESTAMP NULL DEFAULT CURRENT_TIMESTAMP,
+
+    PRIMARY KEY (announcement_id),
+    KEY idx_ann_org (organization_id),
+    KEY idx_ann_expense (expense_id),
+    KEY idx_ann_status (status),
+    CONSTRAINT fk_ann_org FOREIGN KEY (organization_id) REFERENCES organizations(organization_id) ON DELETE CASCADE,
+    CONSTRAINT fk_ann_proj FOREIGN KEY (project_id) REFERENCES organization_projects(project_id) ON DELETE CASCADE,
+    CONSTRAINT fk_ann_exp FOREIGN KEY (expense_id) REFERENCES expenses(expense_id) ON DELETE CASCADE,
+    CONSTRAINT fk_ann_vproof FOREIGN KEY (verified_proof_id) REFERENCES verified_proofs_data(verified_proof_id) ON DELETE SET NULL,
+    CONSTRAINT fk_ann_user FOREIGN KEY (created_by) REFERENCES users(user_id) ON DELETE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+-- =============================================
+-- 17. ANOMALY DETECTIONS (Supports Both Expense Documents & Delivery Proofs)
+-- =============================================
+CREATE TABLE anomaly_detections (
+    anomaly_id BIGINT NOT NULL AUTO_INCREMENT,
+    organization_id BIGINT NOT NULL,
+    project_id BIGINT DEFAULT NULL,
+    expense_id BIGINT NOT NULL,
+    proof_type ENUM('expense_document', 'delivery_proof') NOT NULL DEFAULT 'expense_document',
+    document_id BIGINT NULL DEFAULT NULL,
+    delivery_id BIGINT NULL DEFAULT NULL,
+    proof_url VARCHAR(500) DEFAULT NULL,
+    anomaly_text TEXT NOT NULL,
+    proof_details JSON DEFAULT NULL,
+    verification_status ENUM('pending', 'verified', 'rejected') DEFAULT 'pending',
+    alert_message_status ENUM('pending', 'sent', 'failed') DEFAULT 'pending',
+    created_at TIMESTAMP NULL DEFAULT CURRENT_TIMESTAMP,
+
+    PRIMARY KEY (anomaly_id),
+    KEY idx_anom_org (organization_id),
+    KEY idx_anom_exp (expense_id),
+    KEY idx_anom_exp_type (expense_id, proof_type),
+    KEY idx_anom_document (document_id),
+    KEY idx_anom_delivery (delivery_id),
+    KEY idx_anom_alert (alert_message_status),
+    CONSTRAINT fk_anom_org FOREIGN KEY (organization_id) REFERENCES organizations(organization_id) ON DELETE CASCADE,
+    CONSTRAINT fk_anom_proj FOREIGN KEY (project_id) REFERENCES organization_projects(project_id) ON DELETE CASCADE,
+    CONSTRAINT fk_anom_exp FOREIGN KEY (expense_id) REFERENCES expenses(expense_id) ON DELETE CASCADE,
+    CONSTRAINT fk_anom_document FOREIGN KEY (document_id) REFERENCES expense_documents(document_id) ON DELETE SET NULL,
+    CONSTRAINT fk_anom_delivery FOREIGN KEY (delivery_id) REFERENCES delivery_proofs(delivery_id) ON DELETE SET NULL
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+-- =============================================
+-- 18. REPORTS & DISPUTES
+-- =============================================
+CREATE TABLE reports (
+    report_id BIGINT PRIMARY KEY AUTO_INCREMENT,
+    organization_id BIGINT NOT NULL,
+    project_id BIGINT NULL,
+    contribution_id BIGINT NULL,
+    expense_id BIGINT NULL,
+    user_id BIGINT NULL,
+    guest_email VARCHAR(191) NULL,
+    guest_name VARCHAR(150) NULL,
+    subject VARCHAR(255) NOT NULL,
+    status ENUM('open', 'in_progress', 'resolved', 'closed') DEFAULT 'open',
+    priority ENUM('low', 'medium', 'high') DEFAULT 'medium',
+    access_token VARCHAR(100) NULL,
+    resolved_at TIMESTAMP NULL,
+    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+
+    FOREIGN KEY (organization_id) REFERENCES organizations(organization_id) ON DELETE CASCADE,
+    CONSTRAINT fk_report_project FOREIGN KEY (project_id) REFERENCES organization_projects(project_id) ON DELETE CASCADE,
+    FOREIGN KEY (contribution_id) REFERENCES contributions(contribution_id) ON DELETE CASCADE,
+    CONSTRAINT fk_report_expense FOREIGN KEY (expense_id) REFERENCES expenses(expense_id) ON DELETE CASCADE,
+    FOREIGN KEY (user_id) REFERENCES users(user_id) ON DELETE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+-- =============================================
+-- 19. REPORT MESSAGES
+-- =============================================
+CREATE TABLE report_messages (
+    message_id BIGINT PRIMARY KEY AUTO_INCREMENT,
+    report_id BIGINT NOT NULL,
+    sender_id BIGINT NULL,
+    sender_role ENUM('organization', 'contributor') NOT NULL,
+    message_text TEXT,
+    is_read BOOLEAN DEFAULT FALSE,
+    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+
+    FOREIGN KEY (report_id) REFERENCES reports(report_id) ON DELETE CASCADE,
+    FOREIGN KEY (sender_id) REFERENCES users(user_id) ON DELETE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+-- =============================================
+-- 20. REPORT ATTACHMENTS
+-- =============================================
+CREATE TABLE report_attachments (
+    attachment_id BIGINT PRIMARY KEY AUTO_INCREMENT,
+    message_id BIGINT NOT NULL,
+    file_url VARCHAR(500) NOT NULL,
+    file_name VARCHAR(255),
+    file_type ENUM('image', 'document', 'pdf', 'other') DEFAULT 'other',
+    uploaded_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+
+    FOREIGN KEY (message_id) REFERENCES report_messages(message_id) ON DELETE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+-- =============================================
+-- 21. AI CHATS
+-- =============================================
+CREATE TABLE ai_chats (
+    chat_id BIGINT NOT NULL AUTO_INCREMENT,
+    access_token VARCHAR(100) NOT NULL,
+    received_message TEXT NOT NULL,
+    sent_message TEXT NOT NULL,
+    requested_data JSON DEFAULT NULL,
+    created_at TIMESTAMP NULL DEFAULT CURRENT_TIMESTAMP,
+
+    PRIMARY KEY (chat_id),
+    KEY idx_aichat_token (access_token),
+    KEY idx_aichat_time (created_at)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+-- =============================================
+-- INDEXES FOR PERFORMANCE
+-- =============================================
+CREATE INDEX idx_org_slug ON organizations(slug);
+CREATE INDEX idx_forms_org ON forms(organization_id);
+CREATE INDEX idx_forms_public ON forms(public_slug);
+
+CREATE INDEX idx_projects_org ON organization_projects(organization_id);
+CREATE INDEX idx_projects_slug ON organization_projects(slug);
+CREATE INDEX idx_pictures_project ON project_pictures(project_id);
+
+CREATE INDEX idx_contributions_org ON contributions(organization_id);
+CREATE INDEX idx_contributions_project ON contributions(project_id);
+CREATE INDEX idx_contributions_user ON contributions(user_id);
+CREATE INDEX idx_contributions_payment_id ON contributions(payment_id);
+CREATE INDEX idx_contributions_token ON contributions(access_token);
+
+CREATE INDEX idx_expenses_org ON expenses(organization_id);
+CREATE INDEX idx_expenses_project ON expenses(project_id);
+CREATE INDEX idx_expenses_date ON expenses(expense_date);
+CREATE INDEX idx_expenses_payment_id ON expenses(payment_id);
+
+CREATE INDEX idx_members_org ON organization_members(organization_id);
+CREATE INDEX idx_members_user ON organization_members(user_id);
+
+CREATE INDEX idx_reports_org ON reports(organization_id);
+CREATE INDEX idx_reports_project ON reports(project_id);
+CREATE INDEX idx_reports_expense ON reports(expense_id);
+CREATE INDEX idx_reports_status ON reports(status);
+CREATE INDEX idx_reports_token ON reports(access_token);
+CREATE INDEX idx_reports_token_expense ON reports(access_token, expense_id);
+CREATE INDEX idx_reports_token_contribution ON reports(access_token, contribution_id);
+
+-- =============================================
+-- TRIGGER: AUTOMATIC PROJECT CREATION ON FORM PUBLISH
+-- =============================================
+DELIMITER //
+
+CREATE TRIGGER after_form_published
+AFTER UPDATE ON forms
+FOR EACH ROW
+BEGIN
+    IF NEW.is_published = TRUE AND OLD.is_published = FALSE THEN
+        INSERT INTO organization_projects (
+            organization_id,
+            form_id,
+            name,
+            description,
+            picture_url,
+            created_at,
+            updated_at
+        )
+        VALUES (
+            NEW.organization_id,
+            NEW.form_id,
+            NEW.title,
+            NEW.description,
+            NEW.picture_url,
+            NOW(),
+            NOW()
+        );
+    END IF;
+END;
+//
+
+DELIMITER ;
+
+
+

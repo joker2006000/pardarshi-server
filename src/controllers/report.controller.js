@@ -266,7 +266,7 @@ exports.getReportDetailsAndChat = async (req, res) => {
                 message_id: msg.message_id,
                 sender: msg.sender_role,
                 // If it's the org replying, include the specific member's name so the contributor knows who they are talking to
-                handler_name: msg.sender_role === 'organization' ? msg.admin_name : msg.guest_name,
+                handler_name: msg.sender_role === 'organization' ? msg.admin_name : reportMeta[0].guest_name,
                 handler_pic: msg.sender_role === 'organization' ? msg.admin_pic : null,
                 text: msg.message_text,
                 timestamp: msg.created_at,

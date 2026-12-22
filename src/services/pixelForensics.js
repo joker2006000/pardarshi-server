@@ -132,7 +132,7 @@ const analyzeEla = async (fileBuffer, sourceRgb, gray, width, height) => {
     }
     return {
         quality_results: qualityResults,
-        suspicious: qualityResults.some(result => result.suspicious)
+        suspicious: qualityResults.filter(result => result.suspicious).length >= 2
     };
 };
 
@@ -349,11 +349,20 @@ exports.analyzeJpeg = async (fileBuffer) => {
             fileBuffer, gray, metadata.width, metadata.height
         );
         const blockArtifactGrid = measureBlockArtifactGrid(gray, metadata.width, metadata.height);
-        const copyMove = await analyzeCopyMove(fileBuffer, metadata.width);
-        const indicators = [];
-        if (ela.suspicious) indicators.push('ELA_LOCALIZED_OUTLIERS');
-        if (noiseResidual.suspicious) indicators.push('NOISE_RESIDUAL_OUTLIERS');
-        if (copyMove.suspicious) indicators.push('COPY_MOVE_PATTERN');
+        const copyMoveCandidate = await analyzeCopyMove(fileBuffer, metadata.width);
+        const candidateIndicators = [];
+        if (ela.suspicious) candidateIndicators.push('ELA_LOCALIZED_OUTLIERS');
+        if (noiseResidual.suspicious) candidateIndicators.push('NOISE_RESIDUAL_OUTLIERS');
+        if (copyMoveCandidate.suspicious) candidateIndicators.push('COPY_MOVE_PATTERN');
+
+        const indicators = candidateIndicators.length >= 2 ? candidateIndicators : [];
+        const copyMove = {
+            ...copyMoveCandidate,
+            candidate_detected: copyMoveCandidate.suspicious,
+            suspicious: copyMoveCandidate.suspicious &&
+                (ela.suspicious || noiseResidual.suspicious)
+        };
+        copyMove.suspicious = copyMove.suspicious && indicators.length >= 2;
 
         return {
             status: 'completed',
@@ -363,8 +372,9 @@ exports.analyzeJpeg = async (fileBuffer) => {
             noise_residual: noiseResidual,
             block_artifact_grid: blockArtifactGrid,
             copy_move: copyMove,
+            candidate_indicators: candidateIndicators,
             indicators,
-            suspicious: indicators.length > 0
+            suspicious: indicators.length >= 2
         };
     } finally {
         sourceRgb = null;

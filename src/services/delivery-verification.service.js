@@ -1,6 +1,7 @@
 const db = require('../config/db');
 const documentProcessor = require('../utils/documentProcessor');
 const aiService = require('./ai.service');
+const anomalyVerificationEnabled = require('../config/anomalyVerification');
 
 const editorSoftwarePattern = /(photoshop|canva|snapseed|lightroom|picsart|gimp|facetune|pixlr|photopea)/i;
 
@@ -93,6 +94,11 @@ exports.runDeliveryVerification = async ({
     };
 
     try {
+        if (!anomalyVerificationEnabled) {
+            log('Skipping delivery anomaly checks; anomaly verification is disabled');
+            return;
+        }
+
         log('Started', {
             organizationId,
             projectId,

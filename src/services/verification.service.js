@@ -3,6 +3,7 @@ const documentProcessor = require('../utils/documentProcessor');
 const aiService = require('./ai.service');
 const exifCheck = require('./exifCheck');
 const pixelForensics = require('./pixelForensics');
+const anomalyVerificationEnabled = require('../config/anomalyVerification');
 
 const emitVerificationResult = ({
     io,
@@ -130,6 +131,52 @@ exports.runDocumentVerification = async ({
             software: docData.software,
             isForged: docData.isForged
         });
+
+        if (!anomalyVerificationEnabled) {
+            log('Skipping all receipt anomaly checks; anomaly verification is disabled');
+            await asyncDb.query(
+                `UPDATE expense_documents
+                 SET file_hash = ?, delivery_latitude = ?, delivery_longitude = ?
+                 WHERE file_url = ?`,
+                [docData.fileHash, docData.latitude, docData.longitude, primaryFile.location]
+            );
+            const bypassProofDetails = JSON.stringify({
+                verification_outcome: 'skipped',
+                verification_checks_skipped: true,
+                verification_anomaly_types: [],
+                verification_checks: {
+                    anomaly_verification_enabled: false,
+                    checks_skipped: true
+                },
+                receipt_metadata: {
+                    file_hash: docData.fileHash,
+                    latitude: docData.latitude,
+                    longitude: docData.longitude,
+                    software: docData.software
+                }
+            });
+            await asyncDb.query(
+                `UPDATE expenses SET status = 'approved' WHERE expense_id = ?`,
+                [expenseId]
+            );
+            await asyncDb.query(
+                `INSERT INTO verified_proofs_data (organization_id, project_id, expense_id, document_id, information)
+                 VALUES (?, ?, ?, (SELECT document_id FROM expense_documents WHERE file_url = ? LIMIT 1), ?)`,
+                [organizationId, projectId, expenseId, primaryFile.location, bypassProofDetails]
+            );
+            await queueVerificationNotification({
+                organizationId, projectId, expenseId, guestToken,
+                title: 'Verification Bypassed',
+                body: 'Anomaly verification is disabled. The expense was approved without automated checks.'
+            });
+            emitVerificationResult({
+                io, organizationId, projectId, expenseId, guestToken,
+                status: 'completed',
+                proofType: 'document',
+                message: 'Anomaly verification is disabled. The expense was approved without automated checks.'
+            });
+            return;
+        }
 
         log('Checking for duplicate receipt');
         const [dupCheck] = await asyncDb.query(
