@@ -272,6 +272,20 @@ exports.runDeliveryVerification = async ({
             addressMatch: aiResult.delivery_address_match
         });
 
+        const hasPrintedCoordinates = Boolean(
+            String(photoTextExtraction.printed_coordinates || '').trim()
+        );
+        const hasAddressText = Boolean(
+            String(photoTextExtraction.delivery_address_text || aiResult.delivery_address_text || '').trim()
+        );
+        const hasMapLocation = mapsLocation.maps_location_found === true ||
+            printedAddressPlacesResult.status === 'OK' ||
+            gpsAddressPlacesResult.status === 'OK';
+        const hasLocationEvidence = hasCoordinates ||
+            hasPrintedCoordinates ||
+            hasAddressText ||
+            hasMapLocation;
+
         const analysis = {
             ...aiResult,
             delivery_address_text: photoTextExtraction.delivery_address_text || '',
@@ -292,7 +306,7 @@ exports.runDeliveryVerification = async ({
         };
         const anomalyTypes = [];
 
-        if (!hasCoordinates) addReason(anomalyTypes, 'DELIVERY_LOCATION_MISSING');
+        if (!hasLocationEvidence) addReason(anomalyTypes, 'DELIVERY_LOCATION_MISSING');
         if (photoData.software && editorSoftwarePattern.test(photoData.software)) {
             addReason(anomalyTypes, 'DELIVERY_EDITING_SOFTWARE');
         }
@@ -311,6 +325,10 @@ exports.runDeliveryVerification = async ({
         analysis.verification_anomaly_types = anomalyTypes;
         analysis.verification_checks = {
             gps_coordinates_available: hasCoordinates,
+            location_evidence_available: hasLocationEvidence,
+            printed_coordinates_available: hasPrintedCoordinates,
+            address_text_available: hasAddressText,
+            map_location_found: hasMapLocation,
             bill_available: billRows.length > 0,
             items_match: aiResult.items_match,
             assessment: aiResult.assessment,

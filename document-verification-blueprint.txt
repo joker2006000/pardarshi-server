@@ -166,7 +166,8 @@ src/services/verification.service.js - runDocumentVerification(...)
   2. Searches expense_documents for an existing matching file_hash.
      - The lookup is not scoped to an organization or expense.
      - If found, inserts a DUPLICATE_RECEIPT anomaly with pending verification
-       and alert status, then returns without calling Gemini.
+       and alert status, sets expenses.status='pending', then returns without
+       calling Gemini.
   3. Otherwise updates the document row matching primaryFile.location with
      file_hash and extracted delivery_latitude/delivery_longitude fields.
   4. If metadata indicates possible image editing, inserts a FORGERY_DETECTED
@@ -184,14 +185,18 @@ src/services/verification.service.js - runDocumentVerification(...)
        - sets expenses.status='approved'
        - creates verified_proofs_data with the full AI JSON in information and
          the associated expense_documents.document_id.
+ 12. When one or more invoice anomalies are detected, including forgery, sets
+     expenses.status='pending' for human review. Delivery verification does not
+     update the expense status.
 
 Important interpretation:
   - Payment status and audit status are separate fields. An offline expense is
     inserted as payment_status='success', status='pending'. Successful receipt
     audit changes status to approved; the verifier does not update payment
     totals because those were updated by addOfflineExpense already.
-  - Anomaly rows do not explicitly change the expense status in this service;
-    the expense can remain pending.
+  - Invoice anomaly rows explicitly set the expense status to pending, including
+    the early-return duplicate-receipt path. Delivery anomalies do not change
+    the expense status.
   - A duplicate anomaly returns before the current file row is updated with its
     hash. A forged document continues to AI analysis but cannot be approved.
   - The AI schema contains anomaly_flags and anomaly_reason. Current verification
@@ -205,6 +210,10 @@ Important interpretation:
   - Receipt proof JSON retains the initial marathi_analysis and adds
     final_verification_summary, its word count/status, and anomaly types. The
     final summary is requested at 60-70 whitespace-delimited Marathi words.
+    When anomalies exist, it prioritizes their evidence and review action over
+    passing checks; the earlier free-form marathi_analysis is excluded from the
+    summary prompt, and a reason-focused Marathi fallback is used if generation
+    fails.
   - Receipt anomaly inserts do not set proof_type or document_id explicitly;
     they rely on the database default proof_type='expense_document'.
   - The supplied database structure's expense_documents DDL does not list the
@@ -238,8 +247,9 @@ src/services/delivery-verification.service.js - runDeliveryVerification(...)
      SHA-256 hash.
   2. Checks EXIF latitude/longitude for numeric values in valid geographic
      ranges. Valid coordinates are first resolved to a text address with the
-     Gemini Google Maps tool and are written to delivery_proofs; missing or
-     invalid coordinates later create DELIVERY_LOCATION_MISSING.
+     Gemini Google Maps tool and are written to delivery_proofs.
+     DELIVERY_LOCATION_MISSING is created only when the photo has no valid EXIF
+     GPS, printed coordinates, extracted address text, or successful map result.
   3. Checks the Software tag against Photoshop, Canva, Snapseed, Lightroom,
      PicsArt, GIMP, Facetune, Pixlr, and Photopea. A matching tag later creates
      DELIVERY_EDITING_SOFTWARE. It is an indicator, not proof of editing.

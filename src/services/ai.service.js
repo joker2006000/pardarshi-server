@@ -674,6 +674,25 @@ exports.analyzeDeliveryPhoto = async ({
 const countSummaryWords = (summary) =>
     String(summary || '').trim().split(/\s+/).filter(Boolean).length;
 
+const summaryAnomalyDescriptions = {
+    PRICE_MISMATCH: 'नोंदवलेली खर्चाची रक्कम आणि पावतीवरील एकूण रक्कम जुळत नाही.',
+    CONTEXT_MISMATCH: 'पावतीवरील वस्तू किंवा सेवा खर्चाच्या दिलेल्या कारणाशी जुळत नाहीत.',
+    FORGERY_DETECTED: 'पावतीमध्ये बदल केल्याचा संशय आहे; हा संकेत आहे, निश्चित पुरावा नाही.',
+    CALCULATION_ERROR: 'पावतीवरील आकड्यांची बेरीज किंवा शब्दांतील रक्कम जुळत नाही.',
+    CALCULATION_REVIEW_REQUIRED: 'पावतीवरील गणित स्पष्टपणे पडताळता आले नाही; मानवी तपासणी आवश्यक आहे.',
+    INVOICE_FORENSICS_REVIEW_REQUIRED: 'पावतीची तांत्रिक प्रतिमा तपासणी पूर्ण झाली नाही; कृपया स्वतः तपासा.',
+    DUPLICATE_RECEIPT: 'हीच पावती यापूर्वी दुसऱ्या खर्चासाठी वापरली गेल्याचा संकेत मिळाला.',
+    FAKE_VENDOR_DETECTED: 'पावतीवरील विक्रेत्याची माहिती उपलब्ध नोंदींशी जुळली नाही.',
+    VENDOR_ADDRESS_MISMATCH: 'पावतीवरील विक्रेत्याचा पत्ता उपलब्ध पत्ता-माहितीशी जुळला नाही.',
+    DELIVERY_LOCATION_MISSING: 'डिलिव्हरी फोटोमध्ये GPS, पत्ता किंवा ठिकाणाची पडताळता येणारी माहिती उपलब्ध नाही.',
+    DELIVERY_EDITING_SOFTWARE: 'फोटोच्या मेटाडेटामध्ये संपादन सॉफ्टवेअरचा उल्लेख आहे; हा संकेत आहे, निश्चित पुरावा नाही.',
+    DELIVERY_BILL_UNAVAILABLE: 'डिलिव्हरी फोटोची बिलाशी तुलना करता आली नाही.',
+    DELIVERY_PHOTO_MISMATCH: 'डिलिव्हरी फोटोतील वस्तू बिलातील वस्तूंशी विसंगत दिसतात.',
+    DELIVERY_AI_REVIEW_REQUIRED: 'डिलिव्हरी फोटो आणि बिल याबद्दल निश्चित निष्कर्ष मिळाला नाही; मानवी तपासणी आवश्यक आहे.',
+    DELIVERY_AI_EDITING_SUSPECTED: 'फोटोमध्ये बदल केल्याची दृश्य शक्यता दिसते; कृपया स्वतः तपासा.',
+    DELIVERY_LOCATION_ADDRESS_MISMATCH: 'फोटोवरील पत्ता आणि उपलब्ध GPS/नकाशा पत्ता जुळत नाहीत.'
+};
+
 exports.generateFinalVerificationSummary = async ({
     proofType,
     outcome,
@@ -682,26 +701,37 @@ exports.generateFinalVerificationSummary = async ({
     fallbackSummary
 }) => {
     let draft = '';
+    const detectedAnomalies = Array.isArray(anomalyTypes) ? anomalyTypes : [];
+    const anomalyFindings = detectedAnomalies.map(type => ({
+        type,
+        explanation: summaryAnomalyDescriptions[type] || 'या मुद्द्यासाठी मानवी तपासणी आवश्यक आहे.'
+    }));
+    const summaryEvidence = { ...(verificationData || {}) };
+    delete summaryEvidence.marathi_analysis;
+    delete summaryEvidence.final_verification_summary;
+
     try {
         for (let attempt = 0; attempt < 2; attempt += 1) {
             const retryInstruction = attempt > 0
-                ? `Your previous draft had ${countSummaryWords(draft)} words. Rewrite it to contain 60-70 words.`
+                ? `Your previous draft had ${countSummaryWords(draft)} words. Rewrite it to contain 60-70 whitespace-separated words.`
                 : '';
             const prompt = `
-            Write the final verification summary for this ${proofType} proof in clear,
-            friendly, user-facing Marathi. It must contain 50-60 words, not counted by
-            whitespace. Include the important extracted details, address, items or amount
-            when available, the verification result, and relevant discrepancies. Do not
-            omit an important finding, invent missing information, or claim certainty
+            Write a clear, friendly, user-facing Marathi verification summary for this
+            ${proofType} proof. It must contain 60-70 whitespace-separated words.
+            ${anomalyFindings.length > 0
+                ? `Anomalies were detected. Make these findings the main subject: open by saying the proof needs review, explain every listed finding and its available evidence, and end with a practical request for human review. Keep any passing check to at most one brief clause. Do not lead with or dwell on a bill/context match, and never describe the proof as fully passed while anomalies are listed. Treat review-required or suspected findings as uncertain, not as confirmed fraud or mismatch.`
+                : 'No anomaly was detected. Explain the successful verification in plain language and mention only useful supporting details.'}
+            Do not omit a listed anomaly, invent missing information, or claim certainty
             beyond the supplied evidence. State plainly when information or a lookup was
             unavailable. Do not include internal case codes, raw status/enum labels, or
-            technical terms such as OCR, API, JSON, database, or model; explain findings
-            in everyday language. Return only the summary in the requested JSON field.
+            technical terms such as OCR, API, JSON, database, or model. Return only the
+            summary in the requested JSON field.
 
             Outcome: ${outcome}
-            Anomaly types: ${JSON.stringify(anomalyTypes || [])}
-            Verification data:
-            ${JSON.stringify(verificationData || {})}
+            Anomaly findings:
+            ${JSON.stringify(anomalyFindings)}
+            Supporting verification evidence:
+            ${JSON.stringify(summaryEvidence)}
             ${retryInstruction}
             `;
             const interaction = await ai.interactions.create({
@@ -735,7 +765,9 @@ exports.generateFinalVerificationSummary = async ({
         console.error(`Final ${proofType} verification summary generation failed:`, error);
     }
 
-    const fallback = String(fallbackSummary || '').trim();
+    const fallback = anomalyFindings.length > 0
+        ? `तपासणीत खालील बाबी आढळल्या: ${anomalyFindings.map(item => item.explanation).join(' ')} कृपया मूळ पुरावा तपासून आवश्यक असल्यास योग्य माहिती द्या.`
+        : String(fallbackSummary || '').trim();
     return {
         summary: fallback,
         word_count: countSummaryWords(fallback),

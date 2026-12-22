@@ -11,7 +11,7 @@ const anomalyTranslations = {
     'DUPLICATE_RECEIPT': "ही पावती यापूर्वीच दुसऱ्या खर्चासाठी वापरण्यात आली आहे.",
     'MISSING_DELIVERY_PHOTO': "सामान मिळाल्याचा पुरावा जोडलेला नाही.",
     'DELIVERY_PHOTO_MISMATCH': "पावतीवर लिहिलेले सामान आणि डिलिव्हरी नंतर काढलेल्या फोटोमधील सामान वेगळे दिसत आहे.",
-    'DELIVERY_LOCATION_MISSING': "डिलिव्हरी फोटोमध्ये ठिकाणाचे GPS निर्देशांक उपलब्ध नाहीत.",
+    'DELIVERY_LOCATION_MISSING': "डिलिव्हरी फोटोमध्ये GPS, पत्ता किंवा ठिकाणाची पडताळता येणारी माहिती उपलब्ध नाही.",
     'DELIVERY_LOCATION_ADDRESS_MISMATCH': "डिलिव्हरी फोटोवरील पत्ता आणि GPS/मॅप्सवरून मिळालेला पत्ता जुळत नाही.",
     'DELIVERY_EDITING_SOFTWARE': "फोटोच्या माहितीमध्ये फोटो-संपादन सॉफ्टवेअरचा उल्लेख आढळला आहे; कृपया तपासून पाहा.",
     'DELIVERY_BILL_UNAVAILABLE': "डिलिव्हरी फोटोची बिलाशी तुलना करता आली नाही, कारण या खर्चासाठी बिल उपलब्ध नाही.",
@@ -77,7 +77,7 @@ cron.schedule('*/1 * * * * *', async () => {
                 }
             }
             
-            const pushTitle = "⚠️ कृपया तपासा";
+            const pushTitle = "⚠️ कृपया तपासा (Alert)";
             const proofLabel = alertGroup.proof_type === 'delivery_proof' ? 'डिलिव्हरी फोटो' : 'खर्चाच्या बिल/पावती';
             const pushBody = `${alertGroup.organization_name} — प्रकल्प: ${alertGroup.project_name}. खर्च: ${alertGroup.expense_title} (₹${alertGroup.expense_amount}). ${proofLabel} तपासणी:\n${aiDetailedFeedback}${marathiReasons}`;
             

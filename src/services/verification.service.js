@@ -223,6 +223,10 @@ exports.runDocumentVerification = async ({
                  )`,
                 [organizationId, projectId, expenseId, primaryFile.location, primaryFile.location, duplicateProofDetails]
             );
+            await asyncDb.query(
+                `UPDATE expenses SET status = 'pending' WHERE expense_id = ?`,
+                [expenseId]
+            );
             log('Duplicate receipt anomaly saved');
             await queueVerificationNotification({
                 organizationId, projectId, expenseId, guestToken,
@@ -532,6 +536,10 @@ exports.runDocumentVerification = async ({
                 hasAnomaly,
                 isForged: forensicEditingDetected
             });
+            await asyncDb.query(
+                `UPDATE expenses SET status = 'pending' WHERE expense_id = ?`,
+                [expenseId]
+            );
             await queueVerificationNotification({
                 organizationId, projectId, expenseId, guestToken,
                 title: 'Verification Failed',

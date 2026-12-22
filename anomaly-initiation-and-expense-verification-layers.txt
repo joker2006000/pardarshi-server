@@ -65,8 +65,10 @@ LEVEL 3 - File and metadata checks
     and HEIF.
   - The verifier downloads each image, calculates a SHA-256 hash, reads GPS and
     Software metadata, and stores valid latitude/longitude on delivery_proofs.
-  - Coordinates must be numeric and within latitude/longitude ranges. Missing
-    or invalid coordinates initiate DELIVERY_LOCATION_MISSING.
+  - EXIF coordinates must be numeric and within latitude/longitude ranges.
+    DELIVERY_LOCATION_MISSING is initiated only when EXIF GPS, printed
+    coordinates, extracted address text, and map lookup provide no location
+    information.
   - Software tags matching Photoshop, Canva, Snapseed, Lightroom, PicsArt, GIMP,
     Facetune, Pixlr, or Photopea initiate DELIVERY_EDITING_SOFTWARE.
   - These are metadata signals. GPS can be removed or falsified, and an editor
@@ -152,14 +154,13 @@ LEVEL 6 - Clean verification result
     processor did not flag the image, the verifier sets expenses.status to
     'approved' and inserts the AI result, including final_verification_summary,
     into verified_proofs_data.
+  - Invoice: when an anomaly is detected, including a duplicate receipt, the
+    verifier explicitly sets expenses.status to 'pending' for human review.
   - Delivery: if no delivery anomaly reason was found, the verifier inserts the
     AI result, final_verification_summary, and delivery_id into
     verified_delivery_data.
   - Delivery verification does not approve the expense, change its amount, or
     change payment status.
-  - Receipt anomalies do not explicitly change expenses.status in the
-    verification service. A pending expense can therefore remain pending when
-    anomalies are recorded.
 
 LEVEL 7 - Alert creation
   - alert.cron polls pending anomaly rows, waits at least 15 seconds, and groups
